@@ -1,0 +1,15 @@
+build/
+*.ifs
+*.img
+*.elf
+*.bin
+*.o
+*.d
+*.a
+*.so
+.hangar/
+*.log
+*.sock
+__pycache__/
+*.pyc
+.DS_Store
