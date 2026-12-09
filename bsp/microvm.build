@@ -2,7 +2,7 @@
 # Build with: mkifs -v bsp/microvm.build build/hangar-microvm.ifs
 
 [virtual=x86_64,elf] .bootstrap = {
-    startup-apic -v -T -M 0x100000,0x3f00000 -D8250.3f8^0.115200 -K8250.3f8^0.115200
+    startup-apic -v -T -D8250.3f8^0.115200 -K8250.3f8^0.115200
     PATH=/proc/boot:/bin:/usr/bin LD_LIBRARY_PATH=/proc/boot:/lib:/usr/lib:/lib/dll LDQNX=/proc/boot/ldqnx-64.so.2 procnto-smp-instr -v
 }
 
@@ -31,12 +31,11 @@
     /proc/boot/devb-loopback loopback denyno,rw,heads=64,tracks=32,fd=/dev/vda,blksz=512 blk cache=512k &
     waitfor /dev/lo0 2
 
-    # Start io-sock, create tap0, and start virtio-MMIO net driver (M3)
-    /proc/boot/io-sock &
+    # Start io-sock with HANGAR's native x86_64 VirtIO-Net MMIO driver (M3)
+    /proc/boot/io-sock -d vtnet_mmio &
     waitfor /dev/socket 2
-    /proc/boot/ifconfig tap0 create
-    /proc/boot/ifconfig tap0 10.0.2.15/24 up
-    /proc/boot/hangar-net &
+    /proc/boot/sleep 1
+    /proc/boot/ifconfig vtnet0 10.0.2.15/24 up
 
     # Announce readiness for the hangar fleet orchestrator (M4)
     /proc/boot/hangar-agent
@@ -103,7 +102,7 @@ ping
 
 # HANGAR custom drivers & fleet agent (built by Makefile into build/qnx/)
 hangar-blk=build/qnx/hangar-blk
-hangar-net=build/qnx/hangar-net
+devs-vtnet_mmio.so=build/qnx/devs-vtnet_mmio.so
 hangar-agent=build/qnx/hangar-agent
 hangar-ser=build/qnx/hangar-ser
 bootinfo.dat=build/bootinfo.dat

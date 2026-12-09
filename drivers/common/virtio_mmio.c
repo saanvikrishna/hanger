@@ -92,13 +92,13 @@ int hangar_discover_mmio_slots(struct hangar_mmio_slot *slots, int max_slots,
     }
 #endif
     if (nslots == 0 && max_slots > 0) {
-        int lim = max_slots < 8 ? max_slots : 8;
-        for (int i = 0; i < lim; i++) {
-            slots[i].base = 0xfeb00000ULL + (uint64_t)i * 0x200ULL;
-            slots[i].size = 0x200ULL;
-            slots[i].irq = 5 + (uint32_t)i;
+        /* QEMU -M microvm places 24 VirtIO-MMIO slots at 0xfeb00000..0xfeb02e00 (top-down, GSI 16+i) */
+        for (int idx = 23; idx >= 0 && nslots < max_slots; idx--) {
+            slots[nslots].base = 0xfeb00000ULL + (uint64_t)idx * 0x200ULL;
+            slots[nslots].size = 0x200ULL;
+            slots[nslots].irq = 16u + (uint32_t)idx;
+            nslots++;
         }
-        nslots = lim;
     }
     return nslots;
 }
@@ -131,13 +131,16 @@ int hangar_mmio_open(struct hangar_mmio_dev *dev, uint64_t phys_base, uint64_t s
 
 #ifdef __QNXNTO__
     ThreadCtl(_NTO_TCTL_IO, 0);
-    void *mapped = mmap_device_memory(NULL, dev->size,
+    uint64_t page_base = phys_base & ~0xFFFULL;
+    uint64_t page_off = phys_base & 0xFFFULL;
+    size_t map_len = (size_t)((page_off + dev->size + 0xFFFULL) & ~0xFFFULL);
+    void *mapped = mmap_device_memory(NULL, map_len,
                                       PROT_READ | PROT_WRITE | PROT_NOCACHE,
-                                      0, phys_base);
+                                      0, page_base);
     if (mapped == MAP_FAILED) {
         return -1;
     }
-    dev->mmio = (volatile uint8_t *)mapped;
+    dev->mmio = (volatile uint8_t *)mapped + page_off;
 #else
     /* Host/unit-test mode: caller may pre-populate dev->mmio or pass virtual addr */
     dev->mmio = (volatile uint8_t *)(uintptr_t)phys_base;
@@ -169,7 +172,9 @@ void hangar_mmio_close(struct hangar_mmio_dev *dev) {
         dev->irq_enabled = 0;
     }
     if (dev->mmio) {
-        munmap_device_memory((void *)dev->mmio, dev->size);
+        uint64_t page_off = dev->phys_base & 0xFFFULL;
+        size_t map_len = (size_t)((page_off + dev->size + 0xFFFULL) & ~0xFFFULL);
+        munmap_device_memory((void *)(dev->mmio - page_off), map_len);
     }
 #endif
     dev->mmio = NULL;
@@ -195,6 +200,8 @@ int hangar_mmio_attach_irq(struct hangar_mmio_dev *dev) {
     SIGEV_PULSE_INIT(&ev, dev->coid, SIGEV_PULSE_PRIO_INHERIT, HANGAR_IRQ_PULSE_CODE, 0);
     dev->intr_id = InterruptAttachEvent((int)dev->irq, &ev, _NTO_INTR_FLAGS_TRK_MSK);
     if (dev->intr_id < 0) {
+        fprintf(stderr, "hangar-mmio: InterruptAttachEvent(irq=%u) failed: %s (errno=%d)\n",
+                dev->irq, strerror(errno), errno);
         ConnectDetach(dev->coid);
         ChannelDestroy(dev->chid);
         return -1;
@@ -251,6 +258,9 @@ int hangar_mmio_reset_and_init(struct hangar_mmio_dev *dev, uint64_t requested_f
     uint32_t dev_feat_hi = hangar_mmio_read32(dev, VIRTIO_MMIO_DEVICE_FEATURES);
 
     uint64_t dev_features = ((uint64_t)dev_feat_hi << 32) | dev_feat_lo;
+    if (dev->version >= 2) {
+        requested_features |= VIRTIO_F_VERSION_1;
+    }
     uint64_t drv_features = dev_features & requested_features;
 
     hangar_mmio_write32(dev, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);

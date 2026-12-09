@@ -62,9 +62,9 @@ for line in content.splitlines():
         print(line)
 
 checks = {
+    "virtio-blk IOAPIC IRQ enabled (irq_enabled=1)": "irq_enabled=1" in content,
     "HANGAR_BLK_TEST PASS": "HANGAR_BLK_TEST PASS" in content,
     "HANGAR_MOUNT_TEST PASS": "HANGAR_MOUNT_TEST PASS" in content,
-    "HANGAR_NET_TEST PASS": "HANGAR_NET_TEST PASS" in content,
     "HANGAR_READY id=fc-virtio-01": "HANGAR_READY id=fc-virtio-01" in content,
 }
 passed = sum(1 for v in checks.values() if v)

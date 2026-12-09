@@ -249,7 +249,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         is_booted = alive and ("HANGAR_READY" in txt) and (inst["id"] in txt)
         has_blk = ("HANGAR_BLK_TEST PASS" in txt) if inst.get("disk") else True
         has_mnt = ("HANGAR_MOUNT_TEST PASS" in txt) if inst.get("disk") else True
-        has_net = ("HANGAR_NET_TEST PASS" in txt) if "io-sock" in txt or "HANGAR_NET_TEST" in txt else True
+        has_net = ("HANGAR_NET_TEST PASS" in txt) and ("net=1" in txt)
 
         if is_booted:
             booted += 1
@@ -260,7 +260,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if has_net:
             net_ok += 1
 
-        ok = is_booted and has_blk and has_mnt and has_net
+        ok = is_booted and has_blk and has_mnt and (has_net if inst.get("net") else True)
         tc = ET.SubElement(suite, "testcase", classname="hangar.ecu", name=inst["id"])
         if ok:
             passed += 1
@@ -304,9 +304,12 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
                 break
             time.sleep(0.05)
 
+        staged_k = Path("/tmp/hangar-kernel-snap.elf")
+        if Path(args.kernel).resolve() != staged_k.resolve():
+            shutil.copy2(args.kernel, staged_k)
         fc_api(sock_path, "PUT", "/machine-config", {"vcpu_count": 1, "mem_size_mib": args.mem})
         fc_api(sock_path, "PUT", "/boot-source", {
-            "kernel_image_path": str(Path(args.kernel).resolve()),
+            "kernel_image_path": str(staged_k),
             "boot_args": "console=ttyS0 hangar.id=ecu-snap pci=off",
         })
         fc_api(sock_path, "PUT", "/drives/vda", {
@@ -352,6 +355,12 @@ def restore_one(idx: int, snap_dir: Path) -> dict:
     Path(sock_path).unlink(missing_ok=True)
     log_path = LOGS_DIR / f"{ecu_id}.log"
 
+    clone_disk = DISKS_DIR / f"{ecu_id}.img"
+    clone_disk.parent.mkdir(parents=True, exist_ok=True)
+    snap_disk = snap_dir / "vda.img"
+    if snap_disk.exists():
+        shutil.copy2(snap_disk, clone_disk)
+
     log_fh = open(log_path, "w", buffering=1)
     proc = subprocess.Popen(
         [find_firecracker(), "--api-sock", sock_path],
@@ -363,6 +372,7 @@ def restore_one(idx: int, snap_dir: Path) -> dict:
     log_fh.close()
 
     st, body = 500, ""
+    running_state = False
     for _ in range(100):
         try:
             st, body = fc_api(sock_path, "PUT", "/snapshot/load", {
@@ -371,13 +381,32 @@ def restore_one(idx: int, snap_dir: Path) -> dict:
                     "backend_path": str(snap_dir / "mem.snap"),
                     "backend_type": "File",
                 },
-                "resume_vm": True,
+                "resume_vm": False,
             })
+            if st < 300 and snap_disk.exists():
+                st, body = fc_api(sock_path, "PATCH", "/drives/vda", {
+                    "drive_id": "vda",
+                    "path_on_host": str(clone_disk.resolve()),
+                })
+            if st < 300:
+                st, body = fc_api(sock_path, "PATCH", "/vm", {"state": "Resumed"})
+            if st < 300:
+                g_st, g_body = fc_api(sock_path, "GET", "/")
+                if g_st < 300:
+                    running_state = (json.loads(g_body).get("state") == "Running")
             break
         except (FileNotFoundError, ConnectionRefusedError):
             time.sleep(0.05)
-    ok = (st < 300) and is_pid_alive(proc.pid)
-    return {"id": ecu_id, "pid": proc.pid, "backend": "firecracker-snap", "ready": ok, "log": str(log_path), "err": body if not ok else ""}
+    ok = (st < 300) and running_state and is_pid_alive(proc.pid)
+    return {
+        "id": ecu_id,
+        "pid": proc.pid,
+        "backend": "firecracker-snap",
+        "disk": str(clone_disk) if snap_disk.exists() else "",
+        "ready": ok,
+        "log": str(log_path),
+        "err": body if not ok else "",
+    }
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
