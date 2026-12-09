@@ -47,6 +47,7 @@
 #define VIRTIO_STATUS_DRIVER_OK         4u
 #define VIRTIO_STATUS_FEATURES_OK       8u
 #define VIRTIO_STATUS_FAILED            128u
+#define VIRTIO_F_VERSION_1              (1ULL << 32)
 
 /* Virtqueue Descriptor Flags */
 #define VRING_DESC_F_NEXT               1u

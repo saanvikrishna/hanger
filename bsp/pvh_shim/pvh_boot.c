@@ -88,6 +88,179 @@ static void serial_puthex64(uint64_t v) {
     }
 }
 
+static uint8_t acpi_checksum(const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    uint8_t sum = 0;
+    for (size_t i = 0; i < len; i++) {
+        sum = (uint8_t)(sum + p[i]);
+    }
+    return (uint8_t)(0u - sum);
+}
+
+struct acpi_rsdp {
+    char sig[8];
+    uint8_t checksum;
+    char oem_id[6];
+    uint8_t revision;
+    uint32_t rsdt_addr;
+} __attribute__((packed));
+
+struct acpi_sdt_hdr {
+    char sig[4];
+    uint32_t length;
+    uint8_t revision;
+    uint8_t checksum;
+    char oem_id[6];
+    char oem_table_id[8];
+    uint32_t oem_revision;
+    uint32_t creator_id;
+    uint32_t creator_revision;
+} __attribute__((packed));
+
+struct acpi_madt {
+    struct acpi_sdt_hdr hdr;
+    uint32_t lapic_addr;
+    uint32_t flags;
+    /* Entry 0: Processor Local APIC (type=0, len=8) */
+    uint8_t lapic_type;
+    uint8_t lapic_len;
+    uint8_t acpi_proc_id;
+    uint8_t apic_id;
+    uint32_t lapic_flags;
+    /* Entry 1: I/O APIC (type=1, len=12) */
+    uint8_t ioapic_type;
+    uint8_t ioapic_len;
+    uint8_t ioapic_id;
+    uint8_t reserved;
+    uint32_t ioapic_addr;
+    uint32_t gsi_base;
+} __attribute__((packed));
+
+/* Install minimal ACPI 1.0 RSDP/RSDT/MADT in EBDA (0xD0000) if absent, so startup-apic configures IOAPIC GSI 0..23 */
+static void ensure_acpi_madt(uint64_t rsdp_paddr) {
+    if (rsdp_paddr != 0) {
+        return;
+    }
+    /* Skip if hypervisor/firmware (e.g. QEMU qboot) already placed RSDP in BIOS area */
+    for (uintptr_t a = 0x000E0000ULL; a < 0x00100000ULL; a += 16) {
+        const char *p = (const char *)a;
+        if (p[0]=='R'&&p[1]=='S'&&p[2]=='D'&&p[3]==' '&&
+            p[4]=='P'&&p[5]=='T'&&p[6]=='R'&&p[7]==' ') {
+            return;
+        }
+    }
+
+    struct acpi_rsdp *rsdp = (struct acpi_rsdp *)0x000D0000ULL;
+    struct {
+        struct acpi_sdt_hdr hdr;
+        uint32_t entry0;
+    } __attribute__((packed)) *rsdt = (void *)0x000D0100ULL;
+    struct acpi_madt *madt = (struct acpi_madt *)0x000D0200ULL;
+
+    for (size_t i = 0; i < sizeof(*rsdp); i++) ((uint8_t *)rsdp)[i] = 0;
+    for (size_t i = 0; i < sizeof(*rsdt); i++) ((uint8_t *)rsdt)[i] = 0;
+    for (size_t i = 0; i < sizeof(*madt); i++) ((uint8_t *)madt)[i] = 0;
+
+    /* MADT ("APIC") */
+    madt->hdr.sig[0] = 'A'; madt->hdr.sig[1] = 'P'; madt->hdr.sig[2] = 'I'; madt->hdr.sig[3] = 'C';
+    madt->hdr.length = sizeof(*madt);
+    madt->hdr.revision = 1;
+    madt->hdr.oem_id[0] = 'H'; madt->hdr.oem_id[1] = 'A'; madt->hdr.oem_id[2] = 'N';
+    madt->hdr.oem_id[3] = 'G'; madt->hdr.oem_id[4] = 'A'; madt->hdr.oem_id[5] = 'R';
+    madt->lapic_addr = 0xFEE00000u;
+    madt->flags = 1u; /* PCAT_COMPAT */
+    madt->lapic_type = 0u;
+    madt->lapic_len = 8u;
+    madt->acpi_proc_id = 0u;
+    madt->apic_id = 0u;
+    madt->lapic_flags = 1u; /* Enabled */
+    madt->ioapic_type = 1u;
+    madt->ioapic_len = 12u;
+    madt->ioapic_id = 2u;
+    madt->ioapic_addr = 0xFEC00000u;
+    madt->gsi_base = 0u;
+    madt->hdr.checksum = acpi_checksum(madt, sizeof(*madt));
+
+    /* RSDT */
+    rsdt->hdr.sig[0] = 'R'; rsdt->hdr.sig[1] = 'S'; rsdt->hdr.sig[2] = 'D'; rsdt->hdr.sig[3] = 'T';
+    rsdt->hdr.length = sizeof(*rsdt);
+    rsdt->hdr.revision = 1;
+    rsdt->hdr.oem_id[0] = 'H'; rsdt->hdr.oem_id[1] = 'A'; rsdt->hdr.oem_id[2] = 'N';
+    rsdt->hdr.oem_id[3] = 'G'; rsdt->hdr.oem_id[4] = 'A'; rsdt->hdr.oem_id[5] = 'R';
+    rsdt->entry0 = (uint32_t)(uintptr_t)madt;
+    rsdt->hdr.checksum = acpi_checksum(rsdt, sizeof(*rsdt));
+
+    /* RSDP */
+    const char *sig = "RSD PTR ";
+    for (int i = 0; i < 8; i++) rsdp->sig[i] = sig[i];
+    rsdp->oem_id[0] = 'H'; rsdp->oem_id[1] = 'A'; rsdp->oem_id[2] = 'N';
+    rsdp->oem_id[3] = 'G'; rsdp->oem_id[4] = 'A'; rsdp->oem_id[5] = 'R';
+    rsdp->revision = 0;
+    rsdp->rsdt_addr = (uint32_t)(uintptr_t)rsdt;
+    rsdp->checksum = acpi_checksum(rsdp, sizeof(*rsdp));
+
+    /* Point BDA EBDA segment (0x40E) to 0xD000 (phys 0xD0000) */
+    volatile uint16_t *ebda_ptr = (volatile uint16_t *)(uintptr_t)(0x00000400ULL + 0x0EULL);
+    *ebda_ptr = 0xD000u;
+
+    serial_puts("[HANGAR-PVH] installed ACPI MADT @ 0xd0000 (EBDA=0xd000, IOAPIC=0xfec00000 GSI=0)\n");
+}
+
+struct multiboot_info {
+    uint32_t flags;
+    uint32_t mem_lower;
+    uint32_t mem_upper;
+    uint32_t boot_device;
+    uint32_t cmdline;
+    uint32_t mods_count;
+    uint32_t mods_addr;
+    uint32_t syms[4];
+    uint32_t mmap_length;
+    uint32_t mmap_addr;
+} __attribute__((packed));
+
+struct multiboot_mmap_entry {
+    uint32_t size;
+    uint64_t addr;
+    uint64_t len;
+    uint32_t type;
+} __attribute__((packed));
+
+static void build_multiboot_info(const struct hvm_start_info *si, uint64_t ram_above_1m) {
+    volatile struct multiboot_info *mb = (volatile struct multiboot_info *)(uintptr_t)0x000D1000ULL;
+    volatile struct multiboot_mmap_entry *mb_mmap = (volatile struct multiboot_mmap_entry *)(uintptr_t)0x000D1100ULL;
+
+    for (size_t i = 0; i < sizeof(*mb); i++) ((volatile uint8_t *)mb)[i] = 0;
+
+    mb->flags = (1u << 0); /* MEMINFO */
+    mb->mem_lower = 639u;
+    mb->mem_upper = (uint32_t)(ram_above_1m / 1024ULL);
+
+    if (si->cmdline_paddr != 0 && si->cmdline_paddr < 0x100000000ULL) {
+        mb->flags |= (1u << 2); /* CMDLINE */
+        mb->cmdline = (uint32_t)si->cmdline_paddr;
+    }
+
+    if (si->memmap_paddr != 0 && si->memmap_entries > 0) {
+        const struct hvm_memmap_table_entry *mm =
+            (const struct hvm_memmap_table_entry *)(uintptr_t)si->memmap_paddr;
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < si->memmap_entries && count < 16; i++) {
+            if (mm[i].size == 0) continue;
+            mb_mmap[count].size = 20u;
+            mb_mmap[count].addr = mm[i].addr;
+            mb_mmap[count].len = mm[i].size;
+            mb_mmap[count].type = (mm[i].type == 1u) ? 1u : 2u;
+            count++;
+        }
+        if (count > 0) {
+            mb->flags |= (1u << 6); /* MEM_MAP */
+            mb->mmap_addr = 0x000D1100u;
+            mb->mmap_length = count * (uint32_t)sizeof(struct multiboot_mmap_entry);
+        }
+    }
+}
+
 /* Parse virtio_mmio.device=<size>@<addr>:<irq> entries from cmdline */
 static void log_virtio_cmdline(const char *cmdline) {
     const char *p = cmdline;
@@ -168,6 +341,7 @@ void pvh_main(uint64_t start_info_paddr) {
         }
     }
 
+    uint64_t ram_above_1m = 0;
     if (si->memmap_paddr != 0 && si->memmap_entries > 0) {
         struct hvm_memmap_table_entry *mm =
             (struct hvm_memmap_table_entry *)(uintptr_t)si->memmap_paddr;
@@ -181,18 +355,32 @@ void pvh_main(uint64_t start_info_paddr) {
             serial_puts(" type=");
             serial_puthex32(mm[i].type);
             serial_puts("\n");
+            if (mm[i].type == 1 && mm[i].addr <= 0x00100000ULL &&
+                mm[i].addr + mm[i].size > 0x00100000ULL) {
+                uint64_t top = mm[i].addr + mm[i].size;
+                uint64_t avail = top - 0x00100000ULL;
+                if (avail > ram_above_1m) {
+                    ram_above_1m = avail;
+                }
+            }
         }
     }
 
 #ifdef QNX_HANDOFF
+    build_multiboot_info(si, ram_above_1m);
+    ensure_acpi_madt(si->rsdp_paddr);
 #ifndef QNX_ENTRY
 #define QNX_ENTRY 0x00402008ULL
 #endif
-    serial_puts("[HANGAR-PVH] Handing off to QNX 8.0 startup @ ");
+    serial_puts("[HANGAR-PVH] Handing off to QNX 8.0 startup (MB1) @ ");
     serial_puthex64((uint64_t)QNX_ENTRY);
     serial_puts("...\n");
-    void (*qnx_entry)(void) = (void (*)(void))(uintptr_t)QNX_ENTRY;
-    qnx_entry();
+    __asm__ volatile (
+        "jmp *%2"
+        :
+        : "a"((uint64_t)0x2BADB002ULL), "b"((uint64_t)0x000D1000ULL), "r"((uint64_t)QNX_ENTRY)
+        : "memory"
+    );
 #else
     /*
      * Standalone verification mode: emit HANGAR_READY for host/fleet tests.

@@ -113,13 +113,9 @@ static int blk_xfer_chunk(struct hangar_blk_device *bdev, uint32_t type,
         }
     }
     if (!got) {
-        for (int tries = 0; tries < 20000; tries++) {
-            if (hangar_vring_poll_used(&bdev->vq, &used_id, &used_len)) {
-                got = 1;
-                break;
-            }
-            usleep(100);
-        }
+        fprintf(stderr, "hangar-blk: request timeout sec=%llu bytes=%u (keeping descriptors retired)\n",
+                (unsigned long long)sector, bytes);
+        return -ETIMEDOUT;
     }
 
     uint8_t st = *status_v;
@@ -197,7 +193,10 @@ static int blk_init_device(struct hangar_blk_device *bdev, uint64_t base, uint64
     bdev->dma_phys = (uint64_t)(uintptr_t)bdev->dma_buf;
 #endif
 
-    hangar_mmio_attach_irq(&bdev->mmio);
+    int irq_rc = hangar_mmio_attach_irq(&bdev->mmio);
+    if (irq_rc != 0) {
+        fprintf(stderr, "hangar-blk: warning: IRQ attach failed for irq=%u\n", irq);
+    }
     hangar_mmio_driver_ok(&bdev->mmio);
     return 0;
 }
@@ -291,22 +290,23 @@ static int io_sync(resmgr_context_t *ctp, io_sync_t *msg, RESMGR_OCB_T *ocb) {
 }
 
 int main(int argc, char **argv) {
-    struct hangar_mmio_slot slots[8];
+    struct hangar_mmio_slot slots[24];
     int nslots = 0;
 
     for (int i = 1; i < argc; i++) {
         nslots += hangar_parse_mmio_cmdline(argv[i], slots + nslots, 8 - nslots);
     }
     if (nslots == 0) {
-        nslots = hangar_discover_mmio_slots(slots, 8, NULL, 0);
+        nslots = hangar_discover_mmio_slots(slots, 24, NULL, 0);
     }
 
     int found = 0;
     for (int i = 0; i < nslots; i++) {
         if (blk_init_device(&g_bdev, slots[i].base, slots[i].size, slots[i].irq) == 0) {
-            printf("hangar-blk: attached virtio-blk @ 0x%llx (%llu sectors)\n",
+            printf("hangar-blk: attached virtio-blk @ 0x%llx (%llu sectors, irq=%u, irq_enabled=%d)\n",
                    (unsigned long long)slots[i].base,
-                   (unsigned long long)g_bdev.capacity_sectors);
+                   (unsigned long long)g_bdev.capacity_sectors,
+                   slots[i].irq, g_bdev.mmio.irq_enabled);
             found = 1;
             break;
         }

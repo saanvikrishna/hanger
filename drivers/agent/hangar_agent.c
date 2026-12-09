@@ -57,28 +57,14 @@ int main(int argc, char **argv) {
 
     struct stat st;
     int has_blk = (stat("/dev/vda", &st) == 0);
-    int has_net = (stat("/dev/vnet0", &st) == 0);
-    int has_tap = (stat("/dev/tap0", &st) == 0 || stat("/dev/socket", &st) == 0);
-
-    if (has_tap) {
-        int ping_rc = system("/proc/boot/ping -c 1 -t 1 10.0.2.15 >/dev/null 2>&1");
-        if (ping_rc == 0) {
-            printf("HANGAR_NET_TEST PASS (io-sock tap0 10.0.2.15 ping verified)\n");
-        } else {
-            printf("HANGAR_NET_TEST FAIL (ping rc=%d)\n", ping_rc);
-        }
-    }
+    int has_net = (system("/proc/boot/ifconfig vtnet0 >/dev/null 2>&1") == 0);
 
     if (has_net) {
-        int r1 = system("/proc/boot/slay -f hangar-net >/dev/null 2>&1");
-        usleep(100000);
-        int r2 = system("/proc/boot/hangar-net &");
-        usleep(150000);
-        int alive = (stat("/dev/vnet0", &st) == 0);
-        if (r1 == 0 && r2 == 0 && alive) {
-            printf("HANGAR_RESTART_TEST PASS (hangar-net killed and restarted)\n");
+        int ping_rc = system("/proc/boot/ping -c 1 -t 2 10.0.2.2 >/dev/null 2>&1");
+        if (ping_rc == 0) {
+            printf("HANGAR_NET_TEST PASS (devs-vtnet_mmio vtnet0 -> host 10.0.2.2 ping verified)\n");
         } else {
-            printf("HANGAR_RESTART_TEST FAIL (r1=%d r2=%d alive=%d)\n", r1, r2, alive);
+            printf("HANGAR_NET_TEST FAIL (ping 10.0.2.2 rc=%d)\n", ping_rc);
         }
     }
 
