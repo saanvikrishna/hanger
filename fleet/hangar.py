@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""
+HANGAR Fleet Orchestrator (M4 / M5)
+
+Launches N QNX 8.0 microVMs (Firecracker or QEMU -M microvm) with per-ECU
+sparse disk overlays, collects readiness & test results (JUnit XML), and
+supports Firecracker VM snapshot/restore cloning.
+"""
+
+import argparse
+import concurrent.futures
+import http.client
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+STATE_DIR = Path(".hangar")
+LOGS_DIR = STATE_DIR / "logs"
+CONFIGS_DIR = STATE_DIR / "configs"
+DISKS_DIR = Path("/tmp/hangar-disks")
+FLEET_FILE = STATE_DIR / "fleet.json"
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: str):
+        super().__init__("localhost")
+        self.socket_path = socket_path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.socket_path)
+
+
+def fc_api(sock_path: str, method: str, path: str, body: dict | None = None) -> tuple[int, str]:
+    conn = UnixHTTPConnection(sock_path)
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    payload = json.dumps(body) if body is not None else None
+    conn.request(method, path, body=payload, headers=headers)
+    resp = conn.getresponse()
+    data = resp.read().decode("utf-8", errors="replace")
+    conn.close()
+    return resp.status, data
+
+
+def find_firecracker() -> str:
+    local_fc = Path.home() / ".local" / "bin" / "firecracker"
+    if local_fc.exists():
+        return str(local_fc)
+    return "firecracker"
+
+
+def is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def create_sparse_disk(path: Path, size_mb: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        f.truncate(size_mb * 1024 * 1024)
+
+
+def launch_instance(idx: int, backend: str, kernel: str, mem_mb: int,
+                    disk_mb: int, timeout_s: float) -> dict:
+    ecu_id = f"ecu-{idx:03d}"
+    log_path = LOGS_DIR / f"{ecu_id}.log"
+    disk_path = DISKS_DIR / f"{ecu_id}.img"
+    if disk_mb > 0:
+        create_sparse_disk(disk_path, disk_mb)
+
+    if backend == "firecracker":
+        cfg_path = CONFIGS_DIR / f"{ecu_id}.json"
+        drives = []
+        if disk_mb > 0:
+            drives.append({
+                "drive_id": "vda",
+                "path_on_host": str(disk_path.resolve()),
+                "is_root_device": False,
+                "is_read_only": False,
+            })
+        cfg = {
+            "boot-source": {
+                "kernel_image_path": str(Path(kernel).resolve()),
+                "boot_args": f"console=ttyS0 hangar.id={ecu_id} pci=off",
+            },
+            "machine-config": {
+                "vcpu_count": 1,
+                "mem_size_mib": mem_mb,
+            },
+            "drives": drives,
+        }
+        cfg_path.write_text(json.dumps(cfg, indent=2))
+        cmd = [
+            find_firecracker(),
+            "--no-api",
+            "--id", ecu_id,
+            "--config-file", str(cfg_path),
+        ]
+    elif backend == "qemu":
+        qboot = "/usr/share/qemu/qboot.rom"
+        bios_args = ["-bios", qboot] if Path(qboot).exists() else []
+        drive_args = []
+        if disk_mb > 0:
+            drive_args = [
+                "-drive", f"id=hd0,file={disk_path},format=raw,if=none",
+                "-device", "virtio-blk-device,drive=hd0",
+            ]
+        cmd = [
+            "qemu-system-x86_64",
+            "-M", "microvm,x-option-roms=off,isa-serial=on,rtc=on",
+            *bios_args,
+            "-accel", "kvm",
+            "-cpu", "host",
+            "-m", f"{mem_mb}M",
+            "-kernel", str(Path(kernel).resolve()),
+            "-append", f"hangar.id={ecu_id}",
+            *drive_args,
+            "-nographic",
+            "-serial", "stdio",
+            "-monitor", "none",
+            "-no-reboot",
+        ]
+    else:
+        raise ValueError(f"Unknown backend: {backend}")
+
+    log_fh = open(log_path, "w", buffering=1)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    log_fh.close()
+
+    ready = False
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if log_path.exists():
+            try:
+                content = log_path.read_text(errors="replace")
+                if "HANGAR_READY" in content:
+                    ready = True
+                    break
+            except OSError:
+                pass
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+
+    return {
+        "id": ecu_id,
+        "pid": proc.pid,
+        "backend": backend,
+        "mem_mb": mem_mb,
+        "disk": str(disk_path) if disk_mb > 0 else "",
+        "ready": ready,
+        "log": str(log_path),
+    }
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    kernel = args.kernel
+    if not Path(kernel).exists():
+        print(f"Error: kernel/image not found: {kernel}", file=sys.stderr)
+        return 1
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIGS_DIR.mkdir(parents=True, exist_ok=True)
+
+    if FLEET_FILE.exists():
+        cmd_down(args)
+
+    n = args.count
+    staged_kernel = Path("/tmp/hangar-kernel.elf")
+    if Path(kernel).resolve() != staged_kernel.resolve():
+        shutil.copy2(kernel, staged_kernel)
+    kernel_to_boot = str(staged_kernel)
+    print(f"Launching {n} microVMs ({args.backend}, {args.mem} MiB RAM, {args.disk_mb} MiB disk) from {kernel}...")
+
+    workers = min(n, args.parallel)
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [
+            pool.submit(launch_instance, i, args.backend, kernel_to_boot, args.mem, args.disk_mb, args.timeout)
+            for i in range(n)
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+
+    results.sort(key=lambda r: r["id"])
+    FLEET_FILE.write_text(json.dumps(results, indent=2))
+
+    ready_count = sum(1 for r in results if r["ready"])
+    alive_count = sum(1 for r in results if is_pid_alive(r["pid"]))
+    print(f"{ready_count} of {n} microVMs reached ready ({alive_count} of {n} running)")
+    return 0 if ready_count == n else 1
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    if not FLEET_FILE.exists():
+        print("No active fleet (.hangar/fleet.json not found).")
+        return 0
+    fleet = json.loads(FLEET_FILE.read_text())
+    alive = 0
+    ready = 0
+    for inst in fleet:
+        up = is_pid_alive(inst["pid"])
+        if up:
+            alive += 1
+        if inst.get("ready"):
+            ready += 1
+        state = "RUNNING" if up else "STOPPED"
+        rdy = "READY" if inst.get("ready") else "NOT_READY"
+        print(f"{inst['id']:8s}  pid={inst['pid']:<7d}  {inst['backend']:11s}  {state:7s}  {rdy}")
+    print(f"Summary: {alive}/{len(fleet)} running, {ready}/{len(fleet)} ready")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    if not FLEET_FILE.exists():
+        print("No active fleet.", file=sys.stderr)
+        return 1
+    fleet = json.loads(FLEET_FILE.read_text())
+    booted = 0
+    blk_ok = 0
+    mounted = 0
+    net_ok = 0
+    passed = 0
+
+    suite = ET.Element("testsuite", name="hangar-fleet", tests=str(len(fleet)))
+    failures = 0
+
+    for inst in fleet:
+        log_p = Path(inst["log"])
+        alive = is_pid_alive(inst["pid"])
+        txt = log_p.read_text(errors="replace") if log_p.exists() else ""
+        is_booted = alive and ("HANGAR_READY" in txt) and (inst["id"] in txt)
+        has_blk = ("HANGAR_BLK_TEST PASS" in txt) if inst.get("disk") else True
+        has_mnt = ("HANGAR_MOUNT_TEST PASS" in txt) if inst.get("disk") else True
+        has_net = ("HANGAR_NET_TEST PASS" in txt) if "io-sock" in txt or "HANGAR_NET_TEST" in txt else True
+
+        if is_booted:
+            booted += 1
+        if has_blk:
+            blk_ok += 1
+        if has_mnt:
+            mounted += 1
+        if has_net:
+            net_ok += 1
+
+        ok = is_booted and has_blk and has_mnt and has_net
+        tc = ET.SubElement(suite, "testcase", classname="hangar.ecu", name=inst["id"])
+        if ok:
+            passed += 1
+        else:
+            failures += 1
+            fail_el = ET.SubElement(tc, "failure", message="ECU verification failed")
+            fail_el.text = f"booted={is_booted} blk={has_blk} mounted={has_mnt} net={has_net}"
+
+    suite.set("failures", str(failures))
+    junit_path = getattr(args, "junit", None)
+    if junit_path:
+        Path(junit_path).parent.mkdir(parents=True, exist_ok=True)
+        ET.ElementTree(suite).write(junit_path, encoding="utf-8", xml_declaration=True)
+        print(f"JUnit XML written to {junit_path}")
+
+    n = len(fleet)
+    print(f"{booted} of {n} booted, {blk_ok} of {n} blk-ok, {mounted} of {n} mounted, {net_ok} of {n} net-ok, {passed} of {n} passed")
+    return 0 if passed == n else 1
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    snap_dir = Path(args.out).resolve()
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    sock_path = str((snap_dir / "fc-snap.sock").resolve())
+    Path(sock_path).unlink(missing_ok=True)
+
+    disk_path = snap_dir / "vda.img"
+    create_sparse_disk(disk_path, 16)
+    log_path = snap_dir / "fc-snap.log"
+
+    log_fh = open(log_path, "w", buffering=1)
+    proc = subprocess.Popen(
+        [find_firecracker(), "--api-sock", sock_path],
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        for _ in range(50):
+            if Path(sock_path).exists():
+                break
+            time.sleep(0.05)
+
+        fc_api(sock_path, "PUT", "/machine-config", {"vcpu_count": 1, "mem_size_mib": args.mem})
+        fc_api(sock_path, "PUT", "/boot-source", {
+            "kernel_image_path": str(Path(args.kernel).resolve()),
+            "boot_args": "console=ttyS0 hangar.id=ecu-snap pci=off",
+        })
+        fc_api(sock_path, "PUT", "/drives/vda", {
+            "drive_id": "vda",
+            "path_on_host": str(disk_path),
+            "is_root_device": False,
+            "is_read_only": False,
+        })
+        st, body = fc_api(sock_path, "PUT", "/actions", {"action_type": "InstanceStart"})
+        if st >= 300:
+            raise RuntimeError(f"InstanceStart failed ({st}): {body}")
+
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if "HANGAR_READY" in log_path.read_text(errors="replace"):
+                break
+            time.sleep(0.05)
+
+        fc_api(sock_path, "PATCH", "/vm", {"state": "Paused"})
+        st, body = fc_api(sock_path, "PUT", "/snapshot/create", {
+            "snapshot_type": "Full",
+            "snapshot_path": str(snap_dir / "vmstate.snap"),
+            "mem_file_path": str(snap_dir / "mem.snap"),
+        })
+        if st >= 300:
+            raise RuntimeError(f"snapshot/create failed ({st}): {body}")
+        print(f"Snapshot created in {snap_dir} (vmstate.snap + mem.snap)")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        log_fh.close()
+    return 0
+
+
+def restore_one(idx: int, snap_dir: Path) -> dict:
+    ecu_id = f"clone-{idx:03d}"
+    sock_dir = Path("/tmp/hangar-socks")
+    sock_dir.mkdir(parents=True, exist_ok=True)
+    sock_path = str(sock_dir / f"{ecu_id}.sock")
+    Path(sock_path).unlink(missing_ok=True)
+    log_path = LOGS_DIR / f"{ecu_id}.log"
+
+    log_fh = open(log_path, "w", buffering=1)
+    proc = subprocess.Popen(
+        [find_firecracker(), "--api-sock", sock_path],
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    log_fh.close()
+
+    st, body = 500, ""
+    for _ in range(100):
+        try:
+            st, body = fc_api(sock_path, "PUT", "/snapshot/load", {
+                "snapshot_path": str(snap_dir / "vmstate.snap"),
+                "mem_backend": {
+                    "backend_path": str(snap_dir / "mem.snap"),
+                    "backend_type": "File",
+                },
+                "resume_vm": True,
+            })
+            break
+        except (FileNotFoundError, ConnectionRefusedError):
+            time.sleep(0.05)
+    ok = (st < 300) and is_pid_alive(proc.pid)
+    return {"id": ecu_id, "pid": proc.pid, "backend": "firecracker-snap", "ready": ok, "log": str(log_path), "err": body if not ok else ""}
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    snap_dir = Path(args.snap).resolve()
+    if not (snap_dir / "vmstate.snap").exists():
+        print(f"Error: snapshot not found in {snap_dir}", file=sys.stderr)
+        return 1
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    if FLEET_FILE.exists():
+        cmd_down(args)
+
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.count, 16)) as pool:
+        futs = [pool.submit(restore_one, i, snap_dir) for i in range(args.count)]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+
+    results.sort(key=lambda r: r["id"])
+    FLEET_FILE.write_text(json.dumps(results, indent=2))
+    ok_count = sum(1 for r in results if r["ready"])
+    print(f"{ok_count} of {args.count} QNX microVM clones restored and running")
+    return 0 if ok_count == args.count else 1
+
+
+def cmd_down(_args: argparse.Namespace) -> int:
+    if not FLEET_FILE.exists():
+        print("No active fleet.")
+        return 0
+    fleet = json.loads(FLEET_FILE.read_text())
+    stopped = 0
+    for inst in fleet:
+        pid = inst["pid"]
+        if is_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped += 1
+            except OSError:
+                pass
+    time.sleep(0.2)
+    for inst in fleet:
+        pid = inst["pid"]
+        if is_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    FLEET_FILE.unlink(missing_ok=True)
+    print(f"Torn down {stopped} running microVM instances.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="hangar", description="HANGAR QNX microVM Fleet CLI")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_up = sub.add_parser("up", help="Launch N microVM instances")
+    p_up.add_argument("count", type=int, help="Number of virtual ECUs to launch")
+    p_up.add_argument("--backend", choices=["firecracker", "qemu"], default="firecracker")
+    p_up.add_argument("--kernel", default="build/hangar-qnx-pvh.elf", help="Path to ELF/IFS kernel")
+    p_up.add_argument("--mem", type=int, default=64, help="Memory per microVM in MiB")
+    p_up.add_argument("--disk-mb", type=int, default=0, help="Per-ECU sparse VirtIO-Blk disk in MiB")
+    p_up.add_argument("--timeout", type=float, default=30.0, help="Readiness timeout in seconds")
+    p_up.add_argument("--parallel", type=int, default=8, help="Concurrent launch workers")
+    p_up.set_defaults(func=cmd_up)
+
+    p_st = sub.add_parser("status", help="Show fleet status")
+    p_st.set_defaults(func=cmd_status)
+
+    p_vf = sub.add_parser("verify", help="Verify identity, blk, mount, and net across all ECUs")
+    p_vf.add_argument("--junit", default=None, help="Output JUnit XML report path")
+    p_vf.set_defaults(func=cmd_verify)
+
+    p_sn = sub.add_parser("snapshot", help="Boot one QNX ECU and save a Firecracker snapshot")
+    p_sn.add_argument("--kernel", default="build/hangar-qnx-pvh.elf")
+    p_sn.add_argument("--mem", type=int, default=64)
+    p_sn.add_argument("--out", default="/tmp/hangar-snap")
+    p_sn.set_defaults(func=cmd_snapshot)
+
+    p_rs = sub.add_parser("restore", help="Restore N QNX ECU clones from a Firecracker snapshot")
+    p_rs.add_argument("count", type=int)
+    p_rs.add_argument("--snap", default="/tmp/hangar-snap")
+    p_rs.set_defaults(func=cmd_restore)
+
+    p_dn = sub.add_parser("down", help="Stop all microVM instances")
+    p_dn.set_defaults(func=cmd_down)
+
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
