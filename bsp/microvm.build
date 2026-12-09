@@ -1,0 +1,109 @@
+# HANGAR: QNX 8.0 microVM Board Support Package (QEMU microvm & Firecracker)
+# Build with: mkifs -v bsp/microvm.build build/hangar-microvm.ifs
+
+[virtual=x86_64,elf] .bootstrap = {
+    startup-apic -v -T -M 0x100000,0x3f00000 -D8250.3f8^0.115200 -K8250.3f8^0.115200
+    PATH=/proc/boot:/bin:/usr/bin LD_LIBRARY_PATH=/proc/boot:/lib:/usr/lib:/lib/dll LDQNX=/proc/boot/ldqnx-64.so.2 procnto-smp-instr -v
+}
+
+[+script] .script = {
+    procmgr_symlink ../../proc/boot/ldqnx-64.so.2 /usr/lib/ldqnx-64.so.2
+
+    display_msg "HANGAR: QNX 8.0 microVM BSP booting..."
+
+    # System logger
+    slogger2 -s 64k &
+    waitfor /dev/slog2 4
+
+    # 8250 ISA Serial console (COM1: 0x3f8)
+    /proc/boot/hangar-ser &
+    waitfor /dev/ser1 1
+    reopen /dev/ser1
+
+    # Core IPC & entropy (needed by io-sock)
+    pipe &
+    QCRYPTO_CONFIG=/proc/boot/qcrypto.conf random -t &
+    waitfor /dev/random 2
+
+    # Start virtio-MMIO block driver (M2) and plug into io-blk via devb-loopback
+    /proc/boot/hangar-blk &
+    waitfor /dev/vda 1
+    /proc/boot/devb-loopback loopback denyno,rw,heads=64,tracks=32,fd=/dev/vda,blksz=512 blk cache=512k &
+    waitfor /dev/lo0 2
+
+    # Start io-sock, create tap0, and start virtio-MMIO net driver (M3)
+    /proc/boot/io-sock &
+    waitfor /dev/socket 2
+    /proc/boot/ifconfig tap0 create
+    /proc/boot/ifconfig tap0 10.0.2.15/24 up
+    /proc/boot/hangar-net &
+
+    # Announce readiness for the hangar fleet orchestrator (M4)
+    /proc/boot/hangar-agent
+
+    # Interactive shell on serial console
+    [+session] ksh -l &
+}
+
+[type=link] /bin/sh=/proc/boot/ksh
+[type=link] /dev/console=/dev/ser1
+[type=link] /tmp=/dev/shmem
+[type=dir] /mnt
+[uid=0 gid=0 perms=0444] qcrypto.conf={
+openssl-3 tags=*
+}
+
+# Shared libraries
+ldqnx-64.so.2
+libc.so
+libgcc_s.so
+libslog2.so
+libslog2parse.so.1
+libsecpol.so
+libm.so
+libz.so.2
+libfsnotify.so.1
+libqh.so.1
+libexpat.so.2
+libjail.so.1
+libqcrypto.so
+libcrypto.so.3
+qcrypto-openssl-3.so
+libsocket.so
+libcam.so
+io-blk.so
+fs-qnx6.so
+fs-dos.so
+
+# Core QNX utilities
+devc-ser8250
+slogger2
+slog2info
+pipe
+random
+ksh
+pidin
+toybox
+[type=link] ls=toybox
+[type=link] cat=toybox
+[type=link] echo=toybox
+[type=link] dd=toybox
+[type=link] sleep=toybox
+[type=link] grep=toybox
+[type=link] rm=toybox
+mount
+umount
+slay
+on
+mkqnx6fs
+devb-loopback
+io-sock
+ifconfig
+ping
+
+# HANGAR custom drivers & fleet agent (built by Makefile into build/qnx/)
+hangar-blk=build/qnx/hangar-blk
+hangar-net=build/qnx/hangar-net
+hangar-agent=build/qnx/hangar-agent
+hangar-ser=build/qnx/hangar-ser
+bootinfo.dat=build/bootinfo.dat
