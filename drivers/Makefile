@@ -21,7 +21,7 @@ $(OUT_DIR)/hangar-net: common/virtio_mmio.c virtio-net/virtio_net.c | $(OUT_DIR)
 	$(QCC) $(CFLAGS) common/virtio_mmio.c virtio-net/virtio_net.c $(LDFLAGS) -o $@
 
 $(OUT_DIR)/hangar-agent: common/virtio_mmio.c agent/hangar_agent.c | $(OUT_DIR)
-	$(QCC) $(CFLAGS) common/virtio_mmio.c agent/hangar_agent.c $(LDFLAGS) -o $@
+	$(QCC) $(CFLAGS) common/virtio_mmio.c agent/hangar_agent.c $(LDFLAGS) -lsocket -o $@
 
 $(OUT_DIR)/hangar-ser: serial/hangar_ser.c | $(OUT_DIR)
 	$(QCC) $(CFLAGS) serial/hangar_ser.c $(LDFLAGS) -o $@

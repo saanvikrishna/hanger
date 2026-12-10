@@ -12,8 +12,8 @@ if ip link show hgrtap0 >/dev/null 2>&1; then
     python3 scripts/test-qnx-fc-net.sh
 fi
 
-echo "=== 4. QEMU -M microvm QNX 8.0 5-ECU Fleet (Disk + Mount) ==="
-python3 fleet/hangar.py up 5 --backend qemu --kernel build/hangar-qnx-pvh.elf --mem 64 --disk-mb 16 --timeout 30 --parallel 5
+echo "=== 4. QEMU -M microvm QNX 8.0 5-ECU Fleet (Disk + Mount + Rootless VirtIO-Net TCP) ==="
+python3 fleet/hangar.py up 5 --backend qemu --kernel build/hangar-qnx-pvh.elf --mem 64 --disk-mb 16 --net --timeout 30 --parallel 5
 python3 fleet/hangar.py verify
 python3 fleet/hangar.py down
 

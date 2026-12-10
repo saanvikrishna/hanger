@@ -42,10 +42,14 @@ struct hangar_blk_device {
     void *dma_buf;
     uint64_t dma_phys;
     size_t dma_size;
+    int faulted;
 };
 
 static int blk_xfer_chunk(struct hangar_blk_device *bdev, uint32_t type,
                           uint64_t sector, void *buf, uint32_t bytes) {
+    if (bdev->faulted) {
+        return -EIO;
+    }
     if (bytes == 0 || bytes > 4096 || (bytes % VIRTIO_BLK_SECTOR_SIZE) != 0) {
         return -EINVAL;
     }
@@ -113,7 +117,10 @@ static int blk_xfer_chunk(struct hangar_blk_device *bdev, uint32_t type,
         }
     }
     if (!got) {
-        fprintf(stderr, "hangar-blk: request timeout sec=%llu bytes=%u (keeping descriptors retired)\n",
+        /* Reset device to immediately halt any in-flight DMA before retiring */
+        hangar_mmio_write32(&bdev->mmio, VIRTIO_MMIO_STATUS, 0);
+        bdev->faulted = 1;
+        fprintf(stderr, "hangar-blk: request timeout sec=%llu bytes=%u (device reset & faulted)\n",
                 (unsigned long long)sector, bytes);
         return -ETIMEDOUT;
     }
@@ -193,9 +200,10 @@ static int blk_init_device(struct hangar_blk_device *bdev, uint64_t base, uint64
     bdev->dma_phys = (uint64_t)(uintptr_t)bdev->dma_buf;
 #endif
 
-    int irq_rc = hangar_mmio_attach_irq(&bdev->mmio);
-    if (irq_rc != 0) {
-        fprintf(stderr, "hangar-blk: warning: IRQ attach failed for irq=%u\n", irq);
+    if (hangar_mmio_attach_irq(&bdev->mmio) != 0) {
+        fprintf(stderr, "hangar-blk: error: IRQ attach failed for irq=%u; refusing to poll\n", irq);
+        hangar_mmio_close(&bdev->mmio);
+        return -1;
     }
     hangar_mmio_driver_ok(&bdev->mmio);
     return 0;

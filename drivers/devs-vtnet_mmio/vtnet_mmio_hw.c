@@ -33,6 +33,7 @@ struct virtio_net_hdr_v1 {
 static struct {
     int active;
     volatile int running;
+    uint32_t hdr_len;
     struct hangar_mmio_dev mmio;
     struct hangar_vring rxq;
     struct hangar_vring txq;
@@ -130,8 +131,9 @@ int vtnet_hw_init(uint8_t mac_out[6]) {
 
     g_vt.active = 1;
     g_vt.running = 1;
-    fprintf(stderr, "devs-vtnet_mmio: attached @ 0x%llx irq=%u irq_enabled=%d mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
-            (unsigned long long)g_vt.mmio.phys_base,
+    g_vt.hdr_len = (g_vt.mmio.version >= 2) ? (uint32_t)sizeof(struct virtio_net_hdr_v1) : 10u;
+    fprintf(stderr, "devs-vtnet_mmio: attached @ 0x%llx ver=%u hdr=%u irq=%u irq_enabled=%d mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+            (unsigned long long)g_vt.mmio.phys_base, g_vt.mmio.version, g_vt.hdr_len,
             g_vt.mmio.irq, g_vt.mmio.irq_enabled,
             mac_out[0], mac_out[1], mac_out[2], mac_out[3], mac_out[4], mac_out[5]);
     return 0;
@@ -153,9 +155,9 @@ int vtnet_hw_wait_rx(uint8_t *pkt_out, uint32_t max_len, uint32_t *len_out) {
         uint32_t slot = (uint32_t)((addr - g_vt.rx_phys) / VTNET_PKT_MAX);
         hangar_vring_free_desc(&g_vt.rxq, used_id);
 
-        if (slot < VTNET_Q_SIZE && used_len > sizeof(struct virtio_net_hdr_v1)) {
-            uint32_t frame_len = used_len - (uint32_t)sizeof(struct virtio_net_hdr_v1);
-            const uint8_t *frame = g_vt.rx_buf + (uint64_t)slot * VTNET_PKT_MAX + sizeof(struct virtio_net_hdr_v1);
+        if (slot < VTNET_Q_SIZE && used_len > g_vt.hdr_len) {
+            uint32_t frame_len = used_len - g_vt.hdr_len;
+            const uint8_t *frame = g_vt.rx_buf + (uint64_t)slot * VTNET_PKT_MAX + g_vt.hdr_len;
             if (frame_len <= max_len) {
                 memcpy(pkt_out, frame, frame_len);
                 *len_out = frame_len;
@@ -190,11 +192,11 @@ int vtnet_hw_tx(const uint8_t *pkt, uint32_t len) {
         return -EBUSY;
     }
 
-    memset(g_vt.tx_buf, 0, sizeof(struct virtio_net_hdr_v1));
-    memcpy(g_vt.tx_buf + sizeof(struct virtio_net_hdr_v1), pkt, len);
+    memset(g_vt.tx_buf, 0, g_vt.hdr_len);
+    memcpy(g_vt.tx_buf + g_vt.hdr_len, pkt, len);
 
     g_vt.txq.desc[d].addr = g_vt.tx_phys;
-    g_vt.txq.desc[d].len = (uint32_t)(sizeof(struct virtio_net_hdr_v1) + len);
+    g_vt.txq.desc[d].len = g_vt.hdr_len + len;
     g_vt.txq.desc[d].flags = 0;
     g_vt.txq.desc[d].next = 0;
 

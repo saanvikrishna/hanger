@@ -3,7 +3,7 @@
 **Target:** `x86_64` | **QNX Version:** QNX SDP 8.0 | **Hypervisors:** Firecracker v1.18.0 & QEMU `-M microvm`
 
 ## What You Will Build
-A minimal QNX 8.0 Board Support Package (BSP) that boots on **AWS Firecracker** (no PCI bus, no ACPI, no BIOS) using a Xen PVH ELF64 trampoline, `startup-apic`, interrupt-driven VirtIO-MMIO block storage mounted with `fs-qnx6.so`, and `io-sock` networking.
+A minimal QNX 8.0 Board Support Package (BSP) that boots on **AWS Firecracker** and **QEMU `-M microvm`** using a Xen PVH ELF64 trampoline (`pvh_boot.c` translating `hvm_start_info` to Multiboot1 `0x2BADB002` + minimal ACPI MADT for IOAPIC GSI `0..23`), `startup-apic`, interrupt-driven VirtIO-MMIO block storage mounted with `fs-qnx6.so`, and a native `x86_64` `io-sock` `devs-vtnet_mmio.so` network driver.
 
 ## Prerequisites
 - Linux host or WSL2 with `/dev/kvm` read/write access
@@ -17,28 +17,21 @@ Firecracker strips the virtual PC down to APIC/IOAPIC, COM1 (`0x3f8`), and VirtI
 ```bash
 QNX_SDP=~/qnx800 bash scripts/build-qnx.sh
 ```
-This compiles `hangar-blk`, `hangar-net`, `hangar-agent`, and `hangar-ser` with `qcc -Vgcc_ntox86_64` (linked against QNX DDK `-ldrvr`) and packs `build/hangar-microvm.ifs` via `mkifs`.
+This compiles `hangar-blk`, `devs-vtnet_mmio.so` (against QNX SDP 8.0 `usr/include/devs/`), `hangar-agent`, and `hangar-ser` with `qcc -Vgcc_ntox86_64` and packs `build/hangar-microvm.ifs` via `mkifs`.
 
 ## Step 3: Link the PVH ELF64 Image
 ```bash
 make -C bsp/pvh_shim qnx-pvh
 ```
-`pvh_entry.S` enters in 32-bit flat protected mode, builds 4 GiB identity-mapped 4-level page tables, enables 64-bit long mode, parses `hvm_start_info` (`pvh_boot.c`), populates `/proc/boot/bootinfo.dat`, and jumps to `startup-apic`.
+`pvh_entry.S` enters in 32-bit flat protected mode, builds 4 GiB identity-mapped 4-level page tables, enables 64-bit long mode, parses `hvm_start_info` (`pvh_boot.c`), writes a Multiboot1 memory map + ACPI MADT, populates `/proc/boot/bootinfo.dat`, and jumps to `startup-apic` (`0x2BADB002`).
 
-## Step 4: Boot & Verify on Firecracker
+## Step 4: Boot & Verify on Firecracker & QEMU
 ```bash
-python3 scripts/test-qnx-fc-blk.sh
+bash tests/run_all_tests.sh
 ```
 You will see:
-- `hangar-blk: attached virtio-blk @ 0xc0001000`
+- `hangar-blk: attached virtio-blk @ 0xc0001000 (32768 sectors, irq=5, irq_enabled=1)`
 - `HANGAR_BLK_TEST PASS (/dev/vda 512B write+read verified)`
 - `HANGAR_MOUNT_TEST PASS (/dev/lo0 -> /mnt qnx6fs verified)`
-- `HANGAR_NET_TEST PASS (io-sock tap0 10.0.2.15 ping verified)`
-- `HANGAR_READY id=fc-virtio-01 blk=1 lo=1 net=0`
-
-## Step 5: Fan Out a Virtual ECU Fleet
-```bash
-python3 fleet/hangar.py up 20 --backend firecracker --mem 64 --disk-mb 16
-python3 fleet/hangar.py verify --junit build/junit.xml
-python3 fleet/hangar.py down
-```
+- `5 of 5 booted, 5 of 5 blk-ok, 5 of 5 mounted, 5 of 5 net-ok, 5 of 5 passed` (rootless QEMU `-M microvm --net` via `devs-vtnet_mmio.so`)
+- `20 of 20` Firecracker fleet + `100 of 100` snapshot clone restore with live guest `ksh` verification.
