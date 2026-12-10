@@ -71,13 +71,14 @@ def create_sparse_disk(path: Path, size_mb: int) -> None:
 
 
 def launch_instance(idx: int, backend: str, kernel: str, mem_mb: int,
-                    disk_mb: int, timeout_s: float) -> dict:
+                    disk_mb: int, timeout_s: float, net: bool = False) -> dict:
     ecu_id = f"ecu-{idx:03d}"
     log_path = LOGS_DIR / f"{ecu_id}.log"
     disk_path = DISKS_DIR / f"{ecu_id}.img"
     if disk_mb > 0:
         create_sparse_disk(disk_path, disk_mb)
 
+    net_port = 0
     if backend == "firecracker":
         cfg_path = CONFIGS_DIR / f"{ecu_id}.json"
         drives = []
@@ -99,6 +100,13 @@ def launch_instance(idx: int, backend: str, kernel: str, mem_mb: int,
             },
             "drives": drives,
         }
+        if net:
+            tap_name = f"hgrtap{idx}" if Path(f"/sys/class/net/hgrtap{idx}").exists() else "hgrtap0"
+            cfg["network-interfaces"] = [{
+                "iface_id": "eth0",
+                "guest_mac": f"AA:FC:00:00:{(idx >> 8) & 0xff:02X}:{idx & 0xff:02X}",
+                "host_dev_name": tap_name,
+            }]
         cfg_path.write_text(json.dumps(cfg, indent=2))
         cmd = [
             find_firecracker(),
@@ -115,6 +123,13 @@ def launch_instance(idx: int, backend: str, kernel: str, mem_mb: int,
                 "-drive", f"id=hd0,file={disk_path},format=raw,if=none",
                 "-device", "virtio-blk-device,drive=hd0",
             ]
+        net_args = []
+        if net:
+            net_port = 18100 + idx
+            net_args = [
+                "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{net_port}-:8080",
+                "-device", "virtio-net-device,netdev=net0",
+            ]
         cmd = [
             "qemu-system-x86_64",
             "-M", "microvm,x-option-roms=off,isa-serial=on,rtc=on",
@@ -125,6 +140,7 @@ def launch_instance(idx: int, backend: str, kernel: str, mem_mb: int,
             "-kernel", str(Path(kernel).resolve()),
             "-append", f"hangar.id={ecu_id}",
             *drive_args,
+            *net_args,
             "-nographic",
             "-serial", "stdio",
             "-monitor", "none",
@@ -164,6 +180,8 @@ def launch_instance(idx: int, backend: str, kernel: str, mem_mb: int,
         "backend": backend,
         "mem_mb": mem_mb,
         "disk": str(disk_path) if disk_mb > 0 else "",
+        "net": net,
+        "net_port": net_port,
         "ready": ready,
         "log": str(log_path),
     }
@@ -193,7 +211,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [
-            pool.submit(launch_instance, i, args.backend, kernel_to_boot, args.mem, args.disk_mb, args.timeout)
+            pool.submit(launch_instance, i, args.backend, kernel_to_boot, args.mem, args.disk_mb, args.timeout, args.net)
             for i in range(n)
         ]
         for fut in concurrent.futures.as_completed(futs):
@@ -249,7 +267,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
         is_booted = alive and ("HANGAR_READY" in txt) and (inst["id"] in txt)
         has_blk = ("HANGAR_BLK_TEST PASS" in txt) if inst.get("disk") else True
         has_mnt = ("HANGAR_MOUNT_TEST PASS" in txt) if inst.get("disk") else True
-        has_net = ("HANGAR_NET_TEST PASS" in txt) and ("net=1" in txt)
+        if inst.get("net_port"):
+            has_net = False
+            try:
+                with socket.create_connection(("127.0.0.1", int(inst["net_port"])), timeout=2.0) as s:
+                    reply = s.recv(128).decode("utf-8", errors="replace")
+                    has_net = f"HANGAR_TCP_OK id={inst['id']}" in reply
+            except OSError:
+                has_net = False
+        else:
+            has_net = ("HANGAR_NET_TEST PASS" in txt) and ("net=1" in txt)
 
         if is_booted:
             booted += 1
@@ -325,6 +352,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             if "HANGAR_READY" in log_path.read_text(errors="replace"):
+                time.sleep(0.5)
                 break
             time.sleep(0.05)
 
@@ -364,7 +392,7 @@ def restore_one(idx: int, snap_dir: Path) -> dict:
     log_fh = open(log_path, "w", buffering=1)
     proc = subprocess.Popen(
         [find_firecracker(), "--api-sock", sock_path],
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE,
         stdout=log_fh,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -373,6 +401,7 @@ def restore_one(idx: int, snap_dir: Path) -> dict:
 
     st, body = 500, ""
     running_state = False
+    guest_verified = False
     for _ in range(100):
         try:
             st, body = fc_api(sock_path, "PUT", "/snapshot/load", {
@@ -397,7 +426,26 @@ def restore_one(idx: int, snap_dir: Path) -> dict:
             break
         except (FileNotFoundError, ConnectionRefusedError):
             time.sleep(0.05)
-    ok = (st < 300) and running_state and is_pid_alive(proc.pid)
+
+    if running_state and proc.stdin is not None:
+        try:
+            proc.stdin.write(b"cat /mnt/ecu_state.txt && echo HANGAR_CLONE_ALIVE\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+        except OSError:
+            pass
+        g_deadline = time.monotonic() + 3.0
+        while time.monotonic() < g_deadline:
+            try:
+                txt = log_path.read_text(errors="replace") if log_path.exists() else ""
+            except OSError:
+                txt = ""
+            if "HANGAR_QNX6_MOUNT_OK" in txt and "HANGAR_CLONE_ALIVE" in txt:
+                guest_verified = True
+                break
+            time.sleep(0.05)
+
+    ok = (st < 300) and running_state and guest_verified and is_pid_alive(proc.pid)
     return {
         "id": ecu_id,
         "pid": proc.pid,
@@ -470,6 +518,7 @@ def main() -> int:
     p_up.add_argument("--kernel", default="build/hangar-qnx-pvh.elf", help="Path to ELF/IFS kernel")
     p_up.add_argument("--mem", type=int, default=64, help="Memory per microVM in MiB")
     p_up.add_argument("--disk-mb", type=int, default=0, help="Per-ECU sparse VirtIO-Blk disk in MiB")
+    p_up.add_argument("--net", action="store_true", help="Attach VirtIO-Net MMIO (QEMU user-mode TCP fwd or Firecracker TAP)")
     p_up.add_argument("--timeout", type=float, default=30.0, help="Readiness timeout in seconds")
     p_up.add_argument("--parallel", type=int, default=8, help="Concurrent launch workers")
     p_up.set_defaults(func=cmd_up)
