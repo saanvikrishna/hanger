@@ -9,6 +9,7 @@
 
 #include "../common/virtio_mmio.h"
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -70,32 +71,42 @@ static void spawn_tcp_health_responder(const char *id) {
     if (pid != 0) {
         return;
     }
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv < 0) {
-        _exit(1);
-    }
-    int one = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(8080);
-    addr.sin_addr.s_addr = INADDR_ANY;
-
-    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 8) != 0) {
-        close(srv);
-        _exit(1);
-    }
 
     char reply[128];
     int rlen = snprintf(reply, sizeof(reply), "HANGAR_TCP_OK id=%s\n", id);
+
     while (1) {
-        int cli = accept(srv, NULL, NULL);
-        if (cli >= 0) {
-            (void)write(cli, reply, (size_t)rlen);
-            close(cli);
+        int srv = socket(AF_INET, SOCK_STREAM, 0);
+        if (srv < 0) {
+            usleep(200000);
+            continue;
         }
+        int one = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(8080);
+        addr.sin_addr.s_addr = INADDR_ANY;
+
+        if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 8) != 0) {
+            close(srv);
+            usleep(200000);
+            continue;
+        }
+
+        while (1) {
+            int cli = accept(srv, NULL, NULL);
+            if (cli >= 0) {
+                (void)write(cli, reply, (size_t)rlen);
+                close(cli);
+            } else if (errno != EINTR) {
+                break;
+            }
+        }
+        close(srv);
+        usleep(200000);
     }
 }
 

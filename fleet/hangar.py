@@ -79,6 +79,7 @@ def launch_instance(idx: int, backend: str, kernel: str, mem_mb: int,
         create_sparse_disk(disk_path, disk_mb)
 
     net_port = 0
+    exec_port = 0
     if backend == "firecracker":
         cfg_path = CONFIGS_DIR / f"{ecu_id}.json"
         drives = []
@@ -182,6 +183,7 @@ def launch_instance(idx: int, backend: str, kernel: str, mem_mb: int,
         "disk": str(disk_path) if disk_mb > 0 else "",
         "net": net,
         "net_port": net_port,
+        "exec_port": exec_port,
         "ready": ready,
         "log": str(log_path),
     }
@@ -241,9 +243,33 @@ def cmd_status(_args: argparse.Namespace) -> int:
             ready += 1
         state = "RUNNING" if up else "STOPPED"
         rdy = "READY" if inst.get("ready") else "NOT_READY"
-        print(f"{inst['id']:8s}  pid={inst['pid']:<7d}  {inst['backend']:11s}  {state:7s}  {rdy}")
+        net_info = f"tcp=:{inst['net_port']}" if inst.get("net_port") else ("net=tap" if inst.get("net") else "net=off")
+        print(f"{inst['id']:8s}  pid={inst['pid']:<7d}  {inst['backend']:11s}  {state:7s}  {rdy:9s}  {net_info}")
     print(f"Summary: {alive}/{len(fleet)} running, {ready}/{len(fleet)} ready")
     return 0
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    fc_path = Path(find_firecracker())
+    qemu_path = shutil.which("qemu-system-x86_64")
+    kvm_ok = os.access("/dev/kvm", os.R_OK | os.W_OK)
+    pvh_elf = Path("build/hangar-qnx-pvh.elf").exists()
+    ifs_bin = Path("build/hangar-microvm.ifs").exists()
+    tap_ok = Path("/sys/class/net/hgrtap0").exists()
+
+    checks = [
+        ("/dev/kvm R/W", kvm_ok, "required for KVM acceleration (sudo usermod -aG kvm $USER)"),
+        ("Firecracker", fc_path.exists() or shutil.which(str(fc_path)) is not None, str(fc_path)),
+        ("QEMU x86_64", qemu_path is not None, qemu_path or "install qemu-system-x86"),
+        ("PVH ELF64", pvh_elf, "build/hangar-qnx-pvh.elf (make -C bsp/pvh_shim qnx-pvh)"),
+        ("QNX IFS", ifs_bin, "build/hangar-microvm.ifs (QNX_SDP=~/qnx800 bash scripts/build-qnx.sh)"),
+        ("TAP hgrtap0 (opt)", tap_ok, "optional; rootless QEMU --net works without sudo"),
+    ]
+    for name, ok, detail in checks:
+        tag = "OK  " if ok else "WARN"
+        print(f"[{tag}] {name:18s} : {detail}")
+    core_ok = kvm_ok and (qemu_path is not None) and pvh_elf
+    return 0 if core_ok else 1
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -434,7 +460,7 @@ def restore_one(idx: int, snap_dir: Path) -> dict:
             proc.stdin.close()
         except OSError:
             pass
-        g_deadline = time.monotonic() + 3.0
+        g_deadline = time.monotonic() + 10.0
         while time.monotonic() < g_deadline:
             try:
                 txt = log_path.read_text(errors="replace") if log_path.exists() else ""
@@ -540,6 +566,9 @@ def main() -> int:
     p_rs.add_argument("count", type=int)
     p_rs.add_argument("--snap", default="/tmp/hangar-snap")
     p_rs.set_defaults(func=cmd_restore)
+
+    p_dr = sub.add_parser("doctor", help="Check KVM, Firecracker, QEMU, and built QNX images")
+    p_dr.set_defaults(func=cmd_doctor)
 
     p_dn = sub.add_parser("down", help="Stop all microVM instances")
     p_dn.set_defaults(func=cmd_down)

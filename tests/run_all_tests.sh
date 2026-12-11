@@ -13,9 +13,14 @@ if ip link show hgrtap0 >/dev/null 2>&1; then
 fi
 
 echo "=== 4. QEMU -M microvm QNX 8.0 5-ECU Fleet (Disk + Mount + Rootless VirtIO-Net TCP) ==="
+python3 fleet/hangar.py doctor
 python3 fleet/hangar.py up 5 --backend qemu --kernel build/hangar-qnx-pvh.elf --mem 64 --disk-mb 16 --net --timeout 30 --parallel 5
+python3 fleet/hangar.py status
 python3 fleet/hangar.py verify
 python3 fleet/hangar.py down
+
+echo "=== 4b. M6 Microkernel Driver Restartability (slay hangar-blk -> re-attach & I/O resume) ==="
+python3 scripts/test-qnx-driver-restart.sh
 
 echo "=== 5. Firecracker QNX 8.0 20-ECU Fleet (Disk + Mount + JUnit) ==="
 python3 fleet/hangar.py up 20 --backend firecracker --kernel build/hangar-qnx-pvh.elf --mem 64 --disk-mb 16 --timeout 45 --parallel 8

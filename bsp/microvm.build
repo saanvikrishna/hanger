@@ -32,10 +32,10 @@
     waitfor /dev/lo0 2
 
     # Start io-sock with HANGAR's native x86_64 VirtIO-Net MMIO driver (M3)
-    /proc/boot/io-sock -d vtnet_mmio &
+    # supervised for automatic microkernel driver restartability (M6)
+    /proc/boot/hangar-net-supervisor &
     waitfor /dev/socket 2
     /proc/boot/sleep 1
-    /proc/boot/ifconfig vtnet0 10.0.2.15/24 up
 
     # Announce readiness for the hangar fleet orchestrator (M4)
     /proc/boot/hangar-agent
@@ -90,6 +90,7 @@ toybox
 [type=link] sleep=toybox
 [type=link] grep=toybox
 [type=link] rm=toybox
+[type=link] uname=toybox
 mount
 umount
 slay
@@ -99,10 +100,14 @@ devb-loopback
 io-sock
 ifconfig
 ping
+secpolpush
+secpolmonitor
 
 # HANGAR custom drivers & fleet agent (built by Makefile into build/qnx/)
 hangar-blk=build/qnx/hangar-blk
 devs-vtnet_mmio.so=build/qnx/devs-vtnet_mmio.so
 hangar-agent=build/qnx/hangar-agent
 hangar-ser=build/qnx/hangar-ser
+[perms=0755] hangar-net-supervisor=scripts/hangar-net-supervisor.sh
 bootinfo.dat=build/bootinfo.dat
+/etc/system/config/secpol.bin=build/secpol.bin

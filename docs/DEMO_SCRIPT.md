@@ -7,8 +7,9 @@ Report only functional counts of HANGAR software (e.g., `"20 of 20 microVMs pass
 1. **0:00–0:20 (Hook)**: Virtual ECU fleet overview (`README.md` — QNX 8.0 on AWS Firecracker & QEMU `-M microvm`).
 2. **0:20–0:50 (Firecracker & QEMU `-M microvm` QNX boot, no PCI, real IOAPIC IRQs)**:
    - Run `python3 scripts/test-qnx-fc-blk.sh` showing `irq=5, irq_enabled=1`, `HANGAR_BLK_TEST PASS`, `HANGAR_MOUNT_TEST PASS`.
-3. **0:50–1:30 (Native `x86_64` `io-sock` `devs-vtnet_mmio.so` networking)**:
-   - Run `python3 fleet/hangar.py up 5 --backend qemu --mem 64 --disk-mb 16 --net && python3 fleet/hangar.py verify && python3 fleet/hangar.py down` (`5 of 5 net-ok`, zero `sudo`).
+3. **0:50–1:30 (Native `x86_64` `io-sock` `devs-vtnet_mmio.so` networking + M6 driver restartability)**:
+   - Run `python3 fleet/hangar.py doctor && python3 fleet/hangar.py up 5 --backend qemu --mem 64 --disk-mb 16 --net && python3 fleet/hangar.py status && python3 fleet/hangar.py verify && python3 fleet/hangar.py down` (`5 of 5 net-ok`, zero `sudo`).
+   - Run `python3 scripts/test-qnx-driver-restart.sh` (`3 of 3` checks passed: kill `hangar-blk` live, restart, resume `/dev/vda` I/O).
 4. **1:30–2:20 (20-ECU Firecracker Fleet + JUnit XML)**:
    ```bash
    python3 fleet/hangar.py up 20 --backend firecracker --mem 64 --disk-mb 16
