@@ -1,0 +1,51 @@
+# HANGAR QNX 8.0 Security Policy (least-privilege driver & agent types)
+# Compiled with: secpolcompile -m -o build/secpol.bin bsp/hangar.secpol
+
+type hangar_ser_t;
+type hangar_blk_t;
+type hangar_agent_t;
+type io_sock_t;
+
+allow_attach hangar_ser_t {
+    /dev/ser1
+};
+
+allow_attach hangar_blk_t {
+    /dev/vda
+};
+
+allow_attach io_sock_t {
+    /dev/socket
+    /dev/io-sock
+};
+
+allow hangar_ser_t self:ability {
+    nonroot
+    pathspace
+    io
+    interrupt
+};
+
+allow hangar_blk_t self:ability {
+    nonroot
+    pathspace
+    mem_phys
+    map_fixed
+    interrupt
+    rsrcdbmgr
+};
+
+allow io_sock_t self:ability {
+    nonroot
+    pathspace
+    mem_phys
+    map_fixed
+    interrupt
+    prot_exec
+    rsrcdbmgr
+};
+
+allow hangar_agent_t self:ability {
+    nonroot
+    fork
+};

@@ -20,6 +20,9 @@ make qnx-drivers
 mkdir -p build
 python3 -c 'import pathlib; p=pathlib.Path("build/bootinfo.dat"); p.write_bytes(b"HANGBOOT" + b"\x00"*1016)'
 
+echo "Compiling HANGAR QNX 8.0 security policy (secpol)..."
+secpolcompile -m -o build/secpol.bin bsp/hangar.secpol
+
 echo "Building HANGAR QNX 8.0 microVM IFS..."
 make qnx-ifs
 
