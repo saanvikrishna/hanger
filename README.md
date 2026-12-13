@@ -12,6 +12,8 @@ Boot one QNX image as a hundred isolated virtual ECUs on a laptop or a CI runner
 ![Firecracker | QEMU microvm](https://img.shields.io/badge/VMM-Firecracker%20%7C%20QEMU%20microvm-orange)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
+**[▶ Watch the 3-minute demo](https://youtu.be/IniqXCbbjUw)**
+
 **Category:** Low-level Software (board support components and device drivers)
 
 </div>
@@ -26,6 +28,7 @@ Boot one QNX image as a hundred isolated virtual ECUs on a laptop or a CI runner
 | **Runs on** | QNX SDP 8.0 guests, x86_64, on Firecracker v1.18 and QEMU 8.2 `-M microvm` (Linux or WSL2 with KVM) |
 | **Try it** | `bash scripts/setup-host.sh` → `QNX_SDP=~/qnx800 bash scripts/build-qnx.sh && make -C bsp/pvh_shim qnx-pvh` → `bash tests/run_all_tests.sh` |
 | **Key files** | [`pvh_boot.c`](bsp/pvh_shim/pvh_boot.c) · [`virtio_blk.c`](drivers/virtio-blk/virtio_blk.c) · [`vtnet_iosock.c`](drivers/devs-vtnet_mmio/vtnet_iosock.c) · [`hangar.secpol`](bsp/hangar.secpol) · [`hangar.py`](fleet/hangar.py) |
+| **Demo video** | [youtu.be/IniqXCbbjUw](https://youtu.be/IniqXCbbjUw): every feature running live on QNX 8.0 |
 | **Deep dive** | [Architecture](docs/architecture.md) · [Codelab: boot QNX 8.0 on Firecracker](docs/codelab/boot-qnx8-firecracker.md) |
 
 ## Why it matters
