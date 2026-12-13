@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <time.h>
 
 #ifdef __QNXNTO__
 #include <sys/mman.h>
@@ -12,6 +13,8 @@
 #include <hw/inout.h>
 #include <drvr/support.h>
 #endif
+
+static void hangar_mmio_unmap(struct hangar_mmio_dev *dev);
 
 static inline void hangar_mb(void) {
     __sync_synchronize();
@@ -73,12 +76,22 @@ struct hangar_boot_info {
 int hangar_discover_mmio_slots(struct hangar_mmio_slot *slots, int max_slots,
                                char *out_id, size_t out_id_sz) {
     int nslots = 0;
+#ifndef __QNXNTO__
+    (void)out_id; (void)out_id_sz;
+#endif
 #ifdef __QNXNTO__
     FILE *fp = fopen("/proc/boot/bootinfo.dat", "rb");
     if (fp) {
         struct hangar_boot_info bi;
+        /* Assemble the signature at run time so it never appears as a
+         * contiguous literal in this binary (the PVH shim scans the IFS for it). */
+        char sig[8];
+        memcpy(sig, "HANG", 4);
+        memcpy(sig + 4, "BOOT", 4);
         if (fread(&bi, 1, sizeof(bi), fp) == sizeof(bi) &&
-            memcmp(bi.sig, "HANGBOOT", 8) == 0) {
+            memcmp(bi.sig, sig, 8) == 0 && bi.version == HANGAR_BOOT_INFO_PATCHED) {
+            bi.hangar_id[sizeof(bi.hangar_id) - 1] = '\0';
+            bi.cmdline[sizeof(bi.cmdline) - 1] = '\0';
             if (out_id && out_id_sz > 0 && bi.hangar_id[0]) {
                 snprintf(out_id, out_id_sz, "%s", bi.hangar_id);
             }
@@ -130,7 +143,10 @@ int hangar_mmio_open(struct hangar_mmio_dev *dev, uint64_t phys_base, uint64_t s
     dev->irq = irq;
 
 #ifdef __QNXNTO__
-    ThreadCtl(_NTO_TCTL_IO, 0);
+    if (ThreadCtl(_NTO_TCTL_IO, 0) == -1) {
+        fprintf(stderr, "hangar-mmio: ThreadCtl(_NTO_TCTL_IO) failed: %s\n", strerror(errno));
+        return -1;
+    }
     uint64_t page_base = phys_base & ~0xFFFULL;
     uint64_t page_off = phys_base & 0xFFFULL;
     size_t map_len = (size_t)((page_off + dev->size + 0xFFFULL) & ~0xFFFULL);
@@ -148,7 +164,7 @@ int hangar_mmio_open(struct hangar_mmio_dev *dev, uint64_t phys_base, uint64_t s
 
     uint32_t magic = hangar_mmio_read32(dev, VIRTIO_MMIO_MAGIC_VALUE);
     if (magic != VIRTIO_MMIO_MAGIC) {
-        hangar_mmio_close(dev);
+        hangar_mmio_unmap(dev);
         return -1;
     }
 
@@ -156,14 +172,35 @@ int hangar_mmio_open(struct hangar_mmio_dev *dev, uint64_t phys_base, uint64_t s
     dev->device_id = hangar_mmio_read32(dev, VIRTIO_MMIO_DEVICE_ID);
     dev->vendor_id = hangar_mmio_read32(dev, VIRTIO_MMIO_VENDOR_ID);
 
-    if (dev->device_id == 0) {
-        hangar_mmio_close(dev);
+    if (dev->device_id == 0 || (dev->version != 1 && dev->version != 2)) {
+        hangar_mmio_unmap(dev);
         return -1;
     }
     return 0;
 }
 
+void hangar_mmio_reset(struct hangar_mmio_dev *dev) {
+    if (!dev->mmio) {
+        return;
+    }
+    hangar_mmio_write32(dev, VIRTIO_MMIO_STATUS, 0);
+    /* VirtIO 1.2 4.2.3.1: the driver waits for STATUS to read back 0 before
+     * reusing any memory the device may still be accessing. */
+    for (int i = 0; i < 1000 && hangar_mmio_read32(dev, VIRTIO_MMIO_STATUS) != 0; i++) {
+#ifdef __QNXNTO__
+        struct timespec ts = {0, 100000};
+        nanosleep(&ts, NULL);
+#endif
+    }
+}
+
 void hangar_mmio_close(struct hangar_mmio_dev *dev) {
+    /* Unmap only: probing a slot that belongs to another driver must never
+     * disturb that device. Owners call hangar_mmio_reset() first. */
+    hangar_mmio_unmap(dev);
+}
+
+static void hangar_mmio_unmap(struct hangar_mmio_dev *dev) {
 #ifdef __QNXNTO__
     if (dev->irq_enabled) {
         InterruptDetach(dev->intr_id);
@@ -180,7 +217,18 @@ void hangar_mmio_close(struct hangar_mmio_dev *dev) {
     dev->mmio = NULL;
 }
 
-#define HANGAR_IRQ_PULSE_CODE (_PULSE_CODE_MINAVAIL + 1)
+#define HANGAR_IRQ_PULSE_CODE  (_PULSE_CODE_MINAVAIL + 1)
+#define HANGAR_WAKE_PULSE_CODE (_PULSE_CODE_MINAVAIL + 2)
+
+void hangar_mmio_wake(struct hangar_mmio_dev *dev) {
+#ifdef __QNXNTO__
+    if (dev->irq_enabled) {
+        MsgSendPulse(dev->coid, -1, HANGAR_WAKE_PULSE_CODE, 0);
+    }
+#else
+    (void)dev;
+#endif
+}
 
 int hangar_mmio_attach_irq(struct hangar_mmio_dev *dev) {
 #ifdef __QNXNTO__
@@ -220,11 +268,24 @@ int hangar_vring_wait_used(struct hangar_mmio_dev *dev, struct hangar_vring *vq,
         return 1;
     }
 #ifdef __QNXNTO__
-    if (dev->irq_enabled) {
+    if (!dev->irq_enabled) {
+        /* Defensive fallback: never spin; sleep-poll until the deadline. */
+        uint64_t waited = 0;
+        while (waited < timeout_ns) {
+            struct timespec ts = {0, 1000000};
+            nanosleep(&ts, NULL);
+            waited += 1000000ULL;
+            if (hangar_vring_poll_used(vq, out_id, out_len)) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    {
         struct _pulse pulse;
         TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, NULL, &timeout_ns, NULL);
         int r = MsgReceivePulse(dev->chid, &pulse, sizeof(pulse), NULL);
-        if (r == 0) {
+        if (r == 0 && pulse.code == HANGAR_IRQ_PULSE_CODE) {
             uint32_t istat = hangar_mmio_read32(dev, VIRTIO_MMIO_INTERRUPT_STATUS);
             if (istat) {
                 hangar_mmio_write32(dev, VIRTIO_MMIO_INTERRUPT_ACK, istat);
@@ -243,8 +304,9 @@ int hangar_vring_wait_used(struct hangar_mmio_dev *dev, struct hangar_vring *vq,
 }
 
 int hangar_mmio_reset_and_init(struct hangar_mmio_dev *dev, uint64_t requested_features) {
-    /* 1. Reset device */
-    hangar_mmio_write32(dev, VIRTIO_MMIO_STATUS, 0);
+    /* 1. Reset device and wait for the reset to complete */
+    hangar_mmio_reset(dev);
+    dev->features = 0;
 
     /* 2. Set ACKNOWLEDGE, then ACKNOWLEDGE | DRIVER (strict VirtIO 1.2 order) */
     hangar_mmio_write32(dev, VIRTIO_MMIO_STATUS, VIRTIO_STATUS_ACKNOWLEDGE);
@@ -259,7 +321,14 @@ int hangar_mmio_reset_and_init(struct hangar_mmio_dev *dev, uint64_t requested_f
 
     uint64_t dev_features = ((uint64_t)dev_feat_hi << 32) | dev_feat_lo;
     if (dev->version >= 2) {
+        /* A modern (v2) MMIO transport must offer VIRTIO_F_VERSION_1. */
+        if ((dev_features & VIRTIO_F_VERSION_1) == 0) {
+            hangar_mmio_write32(dev, VIRTIO_MMIO_STATUS, VIRTIO_STATUS_FAILED);
+            return -1;
+        }
         requested_features |= VIRTIO_F_VERSION_1;
+    } else {
+        requested_features &= ~VIRTIO_F_VERSION_1;
     }
     uint64_t drv_features = dev_features & requested_features;
 
@@ -279,6 +348,7 @@ int hangar_mmio_reset_and_init(struct hangar_mmio_dev *dev, uint64_t requested_f
         hangar_mmio_write32(dev, VIRTIO_MMIO_GUEST_PAGE_SIZE, 4096);
     }
 
+    dev->features = drv_features;
     return 0;
 }
 
@@ -296,6 +366,12 @@ int hangar_vring_init(struct hangar_mmio_dev *dev, uint32_t queue_idx,
     memset(vq, 0, sizeof(*vq));
 
     hangar_mmio_write32(dev, VIRTIO_MMIO_QUEUE_SEL, queue_idx);
+    if (dev->version >= 2 && hangar_mmio_read32(dev, VIRTIO_MMIO_QUEUE_READY) != 0) {
+        return -1; /* queue already live: must not be reconfigured */
+    }
+    if (dev->version == 1 && hangar_mmio_read32(dev, VIRTIO_MMIO_QUEUE_PFN) != 0) {
+        return -1;
+    }
     uint32_t qmax = hangar_mmio_read32(dev, VIRTIO_MMIO_QUEUE_NUM_MAX);
     if (qmax == 0) {
         return -1;
@@ -320,7 +396,9 @@ int hangar_vring_init(struct hangar_mmio_dev *dev, uint32_t queue_idx,
         return -1;
     }
     off64_t phys = 0;
-    if (mem_offset64(mem, NOFD, 1, &phys, NULL) != 0) {
+    size_t contig = 0;
+    /* The device sees one physical range: require it to be contiguous. */
+    if (mem_offset64(mem, NOFD, vq->mem_size, &phys, &contig) != 0 || contig < vq->mem_size) {
         munmap(mem, vq->mem_size);
         return -1;
     }

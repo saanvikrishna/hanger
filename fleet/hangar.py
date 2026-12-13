@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-HANGAR Fleet Orchestrator (M4 / M5)
+HANGAR fleet orchestrator: virtual QNX 8.0 ECUs on Firecracker and QEMU microvm.
 
 Launches N QNX 8.0 microVMs (Firecracker or QEMU -M microvm) with per-ECU
 sparse disk overlays, collects readiness & test results (JUnit XML), and
@@ -12,6 +12,7 @@ import concurrent.futures
 import http.client
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -64,6 +65,15 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
+def guest_line(txt: str, pattern: str) -> re.Match | None:
+    """Match a guest marker as a whole console line (not a substring).
+
+    The serial console echoes typed input, so a bare substring search could be
+    satisfied by the echo of a command rather than by real guest output.
+    """
+    return re.search(rf"^{pattern}\r?$", txt, re.MULTILINE)
+
+
 def create_sparse_disk(path: Path, size_mb: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "wb") as f:
@@ -93,7 +103,7 @@ def launch_instance(idx: int, backend: str, kernel: str, mem_mb: int,
         cfg = {
             "boot-source": {
                 "kernel_image_path": str(Path(kernel).resolve()),
-                "boot_args": f"console=ttyS0 hangar.id={ecu_id} pci=off",
+                "boot_args": f"console=ttyS0 hangar.id={ecu_id}",
             },
             "machine-config": {
                 "vcpu_count": 1,
@@ -166,7 +176,7 @@ def launch_instance(idx: int, backend: str, kernel: str, mem_mb: int,
         if log_path.exists():
             try:
                 content = log_path.read_text(errors="replace")
-                if "HANGAR_READY" in content:
+                if guest_line(content, rf"HANGAR_READY id={re.escape(ecu_id)} .*"):
                     ready = True
                     break
             except OSError:
@@ -277,50 +287,62 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print("No active fleet.", file=sys.stderr)
         return 1
     fleet = json.loads(FLEET_FILE.read_text())
-    booted = 0
-    blk_ok = 0
-    mounted = 0
-    net_ok = 0
+    n = len(fleet)
+    # Per-feature tallies: [passed, attached]. A feature that was not attached
+    # to an ECU is reported as not applicable, never counted as a pass.
+    tally = {"boot": [0, 0], "blk": [0, 0], "mount": [0, 0], "net": [0, 0]}
     passed = 0
 
-    suite = ET.Element("testsuite", name="hangar-fleet", tests=str(len(fleet)))
+    suite = ET.Element("testsuite", name="hangar-fleet", tests=str(n))
     failures = 0
 
     for inst in fleet:
+        ecu = inst["id"]
         log_p = Path(inst["log"])
         alive = is_pid_alive(inst["pid"])
         txt = log_p.read_text(errors="replace") if log_p.exists() else ""
-        is_booted = alive and ("HANGAR_READY" in txt) and (inst["id"] in txt)
-        has_blk = ("HANGAR_BLK_TEST PASS" in txt) if inst.get("disk") else True
-        has_mnt = ("HANGAR_MOUNT_TEST PASS" in txt) if inst.get("disk") else True
-        if inst.get("net_port"):
-            has_net = False
+        want_disk = bool(inst.get("disk"))
+        want_net = bool(inst.get("net"))
+
+        results: dict[str, bool | None] = {}
+        results["boot"] = alive and bool(guest_line(txt, rf"HANGAR_READY id={re.escape(ecu)} .*"))
+        results["blk"] = bool(guest_line(txt, r"HANGAR_BLK_TEST PASS .*")) if want_disk else None
+        results["mount"] = bool(guest_line(txt, r"HANGAR_MOUNT_TEST PASS .*")) if want_disk else None
+        if not want_net:
+            results["net"] = None
+        elif inst.get("net_port"):
+            # Host -> guest TCP through the guest's virtio-net driver; the reply
+            # must carry this ECU's own identity.
+            ok_net = False
             try:
                 with socket.create_connection(("127.0.0.1", int(inst["net_port"])), timeout=2.0) as s:
                     reply = s.recv(128).decode("utf-8", errors="replace")
-                    has_net = f"HANGAR_TCP_OK id={inst['id']}" in reply
+                    ok_net = reply.strip() == f"HANGAR_TCP_OK id={ecu}"
             except OSError:
-                has_net = False
+                ok_net = False
+            results["net"] = ok_net
         else:
-            has_net = ("HANGAR_NET_TEST PASS" in txt) and ("net=1" in txt)
+            results["net"] = bool(guest_line(txt, r"HANGAR_NET_TEST PASS .*")) and bool(
+                guest_line(txt, rf"HANGAR_READY id={re.escape(ecu)} .* net=1"))
 
-        if is_booted:
-            booted += 1
-        if has_blk:
-            blk_ok += 1
-        if has_mnt:
-            mounted += 1
-        if has_net:
-            net_ok += 1
+        for key, val in results.items():
+            if val is not None:
+                tally[key][1] += 1
+                tally[key][0] += int(val)
 
-        ok = is_booted and has_blk and has_mnt and (has_net if inst.get("net") else True)
-        tc = ET.SubElement(suite, "testcase", classname="hangar.ecu", name=inst["id"])
+        ok = all(v for v in results.values() if v is not None)
+        tc = ET.SubElement(suite, "testcase", classname=f"hangar.{inst['backend']}", name=ecu)
+        props = ET.SubElement(tc, "properties")
+        for key, val in results.items():
+            ET.SubElement(props, "property", name=key,
+                          value="n/a" if val is None else ("pass" if val else "fail"))
         if ok:
             passed += 1
         else:
             failures += 1
             fail_el = ET.SubElement(tc, "failure", message="ECU verification failed")
-            fail_el.text = f"booted={is_booted} blk={has_blk} mounted={has_mnt} net={has_net}"
+            fail_el.text = " ".join(
+                f"{k}={'n/a' if v is None else ('pass' if v else 'fail')}" for k, v in results.items())
 
     suite.set("failures", str(failures))
     junit_path = getattr(args, "junit", None)
@@ -329,8 +351,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
         ET.ElementTree(suite).write(junit_path, encoding="utf-8", xml_declaration=True)
         print(f"JUnit XML written to {junit_path}")
 
-    n = len(fleet)
-    print(f"{booted} of {n} booted, {blk_ok} of {n} blk-ok, {mounted} of {n} mounted, {net_ok} of {n} net-ok, {passed} of {n} passed")
+    def fmt(key: str, label: str) -> str:
+        ok_c, att = tally[key]
+        return f"{ok_c} of {att} {label}" if att else f"{label} n/a (not attached)"
+
+    print(", ".join([fmt("boot", "booted"), fmt("blk", "blk-ok"), fmt("mount", "mounted"),
+                     fmt("net", "net-ok"), f"{passed} of {n} passed"]))
     return 0 if passed == n else 1
 
 
@@ -363,7 +389,7 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         fc_api(sock_path, "PUT", "/machine-config", {"vcpu_count": 1, "mem_size_mib": args.mem})
         fc_api(sock_path, "PUT", "/boot-source", {
             "kernel_image_path": str(staged_k),
-            "boot_args": "console=ttyS0 hangar.id=ecu-snap pci=off",
+            "boot_args": "console=ttyS0 hangar.id=ecu-snap",
         })
         fc_api(sock_path, "PUT", "/drives/vda", {
             "drive_id": "vda",
@@ -376,11 +402,16 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
             raise RuntimeError(f"InstanceStart failed ({st}): {body}")
 
         deadline = time.monotonic() + 15.0
+        snap_ready = False
         while time.monotonic() < deadline:
-            if "HANGAR_READY" in log_path.read_text(errors="replace"):
+            txt = log_path.read_text(errors="replace")
+            if guest_line(txt, r"HANGAR_READY id=ecu-snap .*"):
+                snap_ready = bool(guest_line(txt, r"HANGAR_MOUNT_TEST PASS .*"))
                 time.sleep(0.5)
                 break
             time.sleep(0.05)
+        if not snap_ready:
+            raise RuntimeError(f"template ECU did not reach ready with a mounted QNX6 disk; see {log_path}")
 
         fc_api(sock_path, "PATCH", "/vm", {"state": "Paused"})
         st, body = fc_api(sock_path, "PUT", "/snapshot/create", {
@@ -453,21 +484,33 @@ def restore_one(idx: int, snap_dir: Path) -> dict:
         except (FileNotFoundError, ConnectionRefusedError):
             time.sleep(0.05)
 
+    # Each clone gets its own identity after restore: it writes a unique token
+    # to its own QNX6 filesystem, reads it back, and unmounts (flushing it to
+    # its own disk image). The empty quotes keep the console echo of the typed
+    # command from ever matching the expected output lines.
+    token = f"{ecu_id}-{os.urandom(4).hex()}"
     if running_state and proc.stdin is not None:
+        script = (
+            f'echo HANGAR_CLONE_""TOKEN={token} > /mnt/clone_id.txt\n'
+            "cat /mnt/ecu_state.txt /mnt/clone_id.txt\n"
+            "umount /mnt\n"
+            f'echo HANGAR_CLONE_""DONE id={ecu_id}\n'
+        )
         try:
-            proc.stdin.write(b"cat /mnt/ecu_state.txt && echo HANGAR_CLONE_ALIVE\n")
+            proc.stdin.write(script.encode())
             proc.stdin.flush()
-            proc.stdin.close()
         except OSError:
             pass
-        g_deadline = time.monotonic() + 10.0
+        g_deadline = time.monotonic() + 15.0
         while time.monotonic() < g_deadline:
             try:
                 txt = log_path.read_text(errors="replace") if log_path.exists() else ""
             except OSError:
                 txt = ""
-            if "HANGAR_QNX6_MOUNT_OK" in txt and "HANGAR_CLONE_ALIVE" in txt:
-                guest_verified = True
+            if guest_line(txt, rf"HANGAR_CLONE_DONE id={re.escape(ecu_id)}"):
+                guest_verified = bool(
+                    guest_line(txt, r"HANGAR_QNX6_MOUNT_OK id=ecu-snap")
+                    and guest_line(txt, rf"HANGAR_CLONE_TOKEN={re.escape(token)}"))
                 break
             time.sleep(0.05)
 
@@ -477,10 +520,34 @@ def restore_one(idx: int, snap_dir: Path) -> dict:
         "pid": proc.pid,
         "backend": "firecracker-snap",
         "disk": str(clone_disk) if snap_disk.exists() else "",
+        "token": token,
         "ready": ok,
         "log": str(log_path),
         "err": body if not ok else "",
+        "_stdin": proc.stdin,
     }
+
+
+def check_clone_isolation(results: list[dict]) -> int:
+    """Host-side proof that every clone wrote only to its own disk image.
+
+    Each clone's image must contain its own token and none of the others'.
+    Returns the number of isolated clones.
+    """
+    tokens = {r["id"]: r["token"].encode() for r in results if r.get("disk")}
+    isolated = 0
+    for r in results:
+        if not r.get("disk") or not r["ready"]:
+            continue
+        data = Path(r["disk"]).read_bytes()
+        own = (b"HANGAR_CLONE_TOKEN=" + tokens[r["id"]]) in data
+        foreign = sum(1 for cid, tok in tokens.items() if cid != r["id"] and tok in data)
+        if own and foreign == 0:
+            isolated += 1
+        else:
+            r["ready"] = False
+            r["err"] = f"isolation check failed (own_token={own}, foreign_tokens={foreign})"
+    return isolated
 
 
 def cmd_restore(args: argparse.Namespace) -> int:
@@ -501,10 +568,24 @@ def cmd_restore(args: argparse.Namespace) -> int:
             results.append(fut.result())
 
     results.sort(key=lambda r: r["id"])
+    n = args.count
+    alive_count = sum(1 for r in results if r["ready"])
+    isolated = check_clone_isolation(results)
+    for r in results:
+        stdin = r.pop("_stdin", None)
+        if stdin is not None:
+            try:
+                stdin.close()
+            except OSError:
+                pass
     FLEET_FILE.write_text(json.dumps(results, indent=2))
     ok_count = sum(1 for r in results if r["ready"])
-    print(f"{ok_count} of {args.count} QNX microVM clones restored and running")
-    return 0 if ok_count == args.count else 1
+    print(f"{alive_count} of {n} QNX microVM clones restored and wrote+read back a unique token; "
+          f"{isolated} of {n} disk images isolated (own token only); {ok_count} of {n} passed")
+    for r in results:
+        if not r["ready"]:
+            print(f"  {r['id']}: {r['err'][:200]}", file=sys.stderr)
+    return 0 if ok_count == n else 1
 
 
 def cmd_down(_args: argparse.Namespace) -> int:

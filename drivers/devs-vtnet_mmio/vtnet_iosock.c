@@ -34,8 +34,8 @@ SYSCTL_INT(_qnx_driver, OID_AUTO, vtnet_mmio, CTLFLAG_RD, &vtnet_drvr_ver, 0,
 
 static if_t g_ifp = NULL;
 static volatile int g_running = 0;
-static uint8_t g_tx_scratch[2048];
-static uint8_t g_rx_scratch[2048];
+static volatile int g_rx_done = 1;
+static uint8_t g_rx_scratch[2048]; /* used only by the single RX kthread */
 
 static void vtnet_if_init(void *arg) {
     (void)arg;
@@ -61,12 +61,20 @@ static int vtnet_if_transmit(if_t ifp, struct mbuf *m) {
         return 0;
     }
     int len = m->m_pkthdr.len;
-    if (len > 0 && len <= (int)sizeof(g_tx_scratch)) {
-        m_copydata(m, 0, len, (caddr_t)g_tx_scratch);
-        vtnet_hw_tx(g_tx_scratch, (uint32_t)len);
+    int slot = -1;
+    /* Reserve a per-descriptor DMA buffer (takes the TX lock), copy the frame
+     * straight into it, then submit. No shared scratch buffer, no busy-wait. */
+    uint8_t *buf = (len > 0) ? vtnet_hw_tx_reserve((uint32_t)len, &slot) : NULL;
+    if (buf == NULL) {
+        if_inc_counter(ifp, IFCOUNTER_OERRORS, 1);
+        m_freem(m);
+        return ENOBUFS;
     }
+    m_copydata(m, 0, len, (caddr_t)buf);
+    vtnet_hw_tx_commit(slot, (uint32_t)len);
+    if_inc_counter(ifp, IFCOUNTER_OPACKETS, 1);
+    if_inc_counter(ifp, IFCOUNTER_OBYTES, len);
     m_freem(m);
-    (void)ifp;
     return 0;
 }
 
@@ -85,7 +93,10 @@ static void vtnet_rx_kthread(void *arg) {
             continue;
         }
         struct mbuf *m = m_devget((char *)g_rx_scratch, (int)pkt_len, 0, g_ifp, NULL);
-        if (m != NULL) {
+        if (m == NULL) {
+            if_inc_counter(g_ifp, IFCOUNTER_IQDROPS, 1);
+        } else {
+            if_inc_counter(g_ifp, IFCOUNTER_IPACKETS, 1);
             struct epoch_tracker et;
             CURVNET_SET(if_getvnet(g_ifp));
             NET_EPOCH_ENTER(et);
@@ -94,6 +105,7 @@ static void vtnet_rx_kthread(void *arg) {
             CURVNET_RESTORE();
         }
     }
+    g_rx_done = 1;
     kthread_exit();
 }
 
@@ -123,12 +135,26 @@ static void vtnet_mmio_sysinit(void *arg) {
     if_link_state_change(ifp, LINK_STATE_UP);
 
     g_running = 1;
-    kthread_add(vtnet_rx_kthread, NULL, NULL, NULL, 0, 0, "vtnet_rx");
+    g_rx_done = 0;
+    if (kthread_add(vtnet_rx_kthread, NULL, NULL, NULL, 0, 0, "vtnet_rx") != 0) {
+        g_rx_done = 1;
+        g_running = 0;
+        ether_ifdetach(ifp);
+        if_free(ifp);
+        g_ifp = NULL;
+        vtnet_hw_shutdown();
+    }
 }
 
 static void vtnet_mmio_sysuninit(void *arg) {
     (void)arg;
+    /* Stop the RX kthread and wait for it to leave the hardware layer before
+     * any MMIO or DMA memory is released. */
     g_running = 0;
+    vtnet_hw_stop();
+    for (int i = 0; i < 50 && !g_rx_done; i++) {
+        pause("vtnstop", hz / 20);
+    }
     vtnet_hw_shutdown();
     if (g_ifp != NULL) {
         ether_ifdetach(g_ifp);

@@ -39,6 +39,8 @@ SECTIONS
 
     . = 0x00400200;
     .qnx_ifs 0x00400200 : AT(0x00400200) {
+        _qnx_ifs_start = .;
         *(.qnx_ifs)
+        _qnx_ifs_end = .;
     } :qnx
 }

@@ -11,37 +11,42 @@
 
     display_msg "HANGAR: QNX 8.0 microVM BSP booting..."
 
+    # Enforce the HANGAR security policy (bsp/hangar.secpol). Every service
+    # that stays running is started under its own security type with `on -T`;
+    # the HANGAR drivers additionally run as dedicated non-root users.
+    secpolpush
+
     # System logger
-    slogger2 -s 64k &
+    on -T slogger2_t /proc/boot/slogger2 -s 64k &
     waitfor /dev/slog2 4
 
     # 8250 ISA Serial console (COM1: 0x3f8)
-    /proc/boot/hangar-ser &
+    on -T hangar_ser_t -u 20:20 /proc/boot/hangar-ser &
     waitfor /dev/ser1 1
     reopen /dev/ser1
 
     # Core IPC & entropy (needed by io-sock)
-    pipe &
-    QCRYPTO_CONFIG=/proc/boot/qcrypto.conf random -t &
+    on -T pipe_t /proc/boot/pipe &
+    QCRYPTO_CONFIG=/proc/boot/qcrypto.conf on -T random_t /proc/boot/random &
     waitfor /dev/random 2
 
-    # Start virtio-MMIO block driver (M2) and plug into io-blk via devb-loopback
-    /proc/boot/hangar-blk &
+    # virtio-blk driver (/dev/vda), mounted through io-blk via devb-loopback
+    on -T hangar_blk_t -u 21:21 /proc/boot/hangar-blk &
     waitfor /dev/vda 1
-    /proc/boot/devb-loopback loopback denyno,rw,heads=64,tracks=32,fd=/dev/vda,blksz=512 blk cache=512k &
+    on -T devb_t /proc/boot/devb-loopback loopback denyno,rw,heads=64,tracks=32,fd=/dev/vda,blksz=512 blk cache=512k &
     waitfor /dev/lo0 2
 
-    # Start io-sock with HANGAR's native x86_64 VirtIO-Net MMIO driver (M3)
-    # supervised for automatic microkernel driver restartability (M6)
-    /proc/boot/hangar-net-supervisor &
+    # io-sock with the native x86_64 virtio-net driver (devs-vtnet_mmio.so),
+    # supervised so the network stack restarts automatically after a fault
+    on -T netsup_t /proc/boot/ksh /proc/boot/hangar-net-supervisor &
     waitfor /dev/socket 2
     /proc/boot/sleep 1
 
-    # Announce readiness for the hangar fleet orchestrator (M4)
-    /proc/boot/hangar-agent
+    # Per-ECU readiness report for the fleet tool
+    on -T hangar_agent_t /proc/boot/hangar-agent
 
     # Interactive shell on serial console
-    [+session] ksh -l &
+    [+session] on -T console_t /proc/boot/ksh -l &
 }
 
 [type=link] /bin/sh=/proc/boot/ksh
@@ -110,4 +115,4 @@ hangar-agent=build/qnx/hangar-agent
 hangar-ser=build/qnx/hangar-ser
 [perms=0755] hangar-net-supervisor=scripts/hangar-net-supervisor.sh
 bootinfo.dat=build/bootinfo.dat
-/etc/system/config/secpol.bin=build/secpol.bin
+secpol.bin=build/secpol.bin
