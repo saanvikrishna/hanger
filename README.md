@@ -135,7 +135,7 @@ make -C bsp/pvh_shim qnx-pvh
 bash tests/run_all_tests.sh
 ```
 
-Run a fleet yourself:
+Run a fleet yourself (`./hangar` is the same CLI as `python3 fleet/hangar.py`):
 
 ```bash
 python3 fleet/hangar.py doctor
@@ -165,7 +165,8 @@ drivers/
   devs-vtnet_mmio/         io-sock virtio-net driver (vtnet0)
   serial/                  hangar-ser: /dev/ser1 resource manager
   agent/                   hangar-agent: per-ECU readiness and health
-fleet/hangar.py            fleet CLI: up, verify, snapshot, restore
+fleet/hangar.py            fleet CLI: up, verify, snapshot, restore, shell
+hangar                     CLI launcher (./hangar <command>)
 scripts/                   build, host setup, network supervisor, guest tests
 tests/                     unit tests and the full suite runner
 docs/                      architecture guide, diagram and codelab

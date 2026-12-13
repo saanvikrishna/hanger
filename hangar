@@ -1,0 +1,8 @@
+#!/usr/bin/env python3
+"""HANGAR fleet CLI launcher: ./hangar <command> (same as python3 fleet/hangar.py)."""
+import os
+import runpy
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet"))
+runpy.run_path(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet", "hangar.py"), run_name="__main__")
