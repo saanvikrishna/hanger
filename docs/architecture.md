@@ -132,4 +132,5 @@ The service rules were recorded with `secpolgenerate` while the full workload ra
 | `up N --backend {firecracker,qemu} [--disk-mb M] [--net]` | Launches N ECUs from one image, each with its own identity, sparse disk and (QEMU) a forwarded TCP port. |
 | `verify [--junit FILE]` | Matches exact guest output lines per ECU and probes each ECU over TCP. Features not attached are reported as not applicable. JUnit test cases carry `boot`/`blk`/`mount`/`net` properties for CI. |
 | `snapshot` / `restore N` | Boots a template ECU, snapshots it with Firecracker, and restores N clones, each with its own disk copy. Every clone writes a unique token to its own QNX6 filesystem, reads it back and unmounts. The host then confirms each disk image holds that clone's token and no other's. |
+| `shell` | Boots one ECU with its QNX console on your terminal: type QNX commands at the `ksh` prompt, Ctrl-A then X powers it off. |
 | `status` / `down` | Lists and stops the fleet. |

@@ -593,6 +593,33 @@ def cmd_restore(args: argparse.Namespace) -> int:
     return 0 if ok_count == n else 1
 
 
+def cmd_shell(args: argparse.Namespace) -> int:
+    """Boot one QNX ECU on QEMU microvm with its console attached to this terminal.
+
+    Type QNX commands at the ksh prompt; press Ctrl-A then X to power the ECU off.
+    """
+    kernel = Path(args.kernel)
+    if not kernel.exists():
+        print(f"Error: kernel/image not found: {kernel}", file=sys.stderr)
+        return 1
+    DISKS_DIR.mkdir(parents=True, exist_ok=True)
+    disk = DISKS_DIR / f"{args.id}.img"
+    if not disk.exists():
+        create_sparse_disk(disk, args.disk_mb)
+    qboot = "/usr/share/qemu/qboot.rom"
+    cmd = [
+        "qemu-system-x86_64", "-M", "microvm,x-option-roms=off,isa-serial=on,rtc=on",
+        *(["-bios", qboot] if Path(qboot).exists() else []),
+        "-accel", "kvm", "-cpu", "host", "-m", f"{args.mem}M",
+        "-kernel", str(kernel.resolve()), "-append", f"hangar.id={args.id}",
+        "-drive", f"id=hd0,file={disk},format=raw,if=none", "-device", "virtio-blk-device,drive=hd0",
+        "-netdev", "user,id=net0", "-device", "virtio-net-device,netdev=net0",
+        "-nographic", "-serial", "mon:stdio", "-monitor", "none", "-no-reboot",
+    ]
+    print(f"Booting QNX ECU '{args.id}' (Ctrl-A then X powers it off)...", flush=True)
+    return subprocess.call(cmd)
+
+
 def cmd_down(_args: argparse.Namespace) -> int:
     if not FLEET_FILE.exists():
         print("No active fleet.")
@@ -655,6 +682,13 @@ def main() -> int:
 
     p_dr = sub.add_parser("doctor", help="Check KVM, Firecracker, QEMU, and built QNX images")
     p_dr.set_defaults(func=cmd_doctor)
+
+    p_sh = sub.add_parser("shell", help="Boot one QNX ECU with its console on this terminal")
+    p_sh.add_argument("--id", default="ecu-console")
+    p_sh.add_argument("--kernel", default="build/hangar-qnx-pvh.elf")
+    p_sh.add_argument("--mem", type=int, default=64)
+    p_sh.add_argument("--disk-mb", type=int, default=16)
+    p_sh.set_defaults(func=cmd_shell)
 
     p_dn = sub.add_parser("down", help="Stop all microVM instances")
     p_dn.set_defaults(func=cmd_down)
