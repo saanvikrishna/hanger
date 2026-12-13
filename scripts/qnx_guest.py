@@ -73,9 +73,23 @@ class QemuGuest:
             self.proc.kill()
 
 
+class Checks(dict):
+    """Named pass/fail checks that are printed the moment each one is decided."""
+
+    def __init__(self, names):
+        super().__init__(names)
+        self.shown = set()
+
+    def __setitem__(self, name, ok):
+        super().__setitem__(name, bool(ok))
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name}", flush=True)
+        self.shown.add(name)
+
+
 def report(title: str, checks: dict) -> int:
     passed = sum(1 for v in checks.values() if v)
     for name, ok in checks.items():
-        print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
-    print(f"{title}: {passed} of {len(checks)} checks passed")
+        if name not in getattr(checks, "shown", ()):
+            print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
+    print(f"{title}: {passed} of {len(checks)} checks passed", flush=True)
     return 0 if passed == len(checks) else 1

@@ -14,7 +14,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qnx_guest import QemuGuest, report  # noqa: E402
+from qnx_guest import Checks, QemuGuest, report  # noqa: E402
 
 PORT = 18190
 ECU = "ecu-net-restart"
@@ -35,12 +35,12 @@ def tcp_ok(timeout: float) -> bool:
 
 def main() -> int:
     g = QemuGuest(ECU, net_port=PORT)
-    checks = {
+    checks = Checks({
         "Boot: vtnet0 up, guest -> host TCP verified": False,
         "Host -> guest TCP :8080 before fault": False,
         "io-sock killed, supervisor restarted vtnet0": False,
         "Host -> guest TCP :8080 resumed after restart": False,
-    }
+    })
     try:
         checks["Boot: vtnet0 up, guest -> host TCP verified"] = (
             g.wait_line(rf"HANGAR_READY id={ECU} .* net=1", 25)

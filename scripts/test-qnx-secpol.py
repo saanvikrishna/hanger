@@ -12,19 +12,19 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qnx_guest import QemuGuest, report  # noqa: E402
+from qnx_guest import Checks, QemuGuest, report  # noqa: E402
 
 ECU = "ecu-secpol"
 
 
 def main() -> int:
     g = QemuGuest(ECU, disk_mb=16, net_port=18192)
-    checks = {
+    checks = Checks({
         "Boot with policy enforced: block, mount and network ready": False,
         "Services typed: hangar_ser_t, hangar_blk_t, io_sock_t, devb_t": False,
         "hangar-ser under hangar_blk_t: /dev/ser1 attach denied": False,
         "console may not launch processes as hangar_ser_t": False,
-    }
+    })
     try:
         checks["Boot with policy enforced: block, mount and network ready"] = g.wait_line(
             rf"HANGAR_READY id={ECU} blk=1 lo=1 net=1", 40)

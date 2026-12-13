@@ -11,7 +11,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qnx_guest import QemuGuest, report  # noqa: E402
+from qnx_guest import Checks, QemuGuest, report  # noqa: E402
 
 LOOPBACK = ("on -T devb_t /proc/boot/devb-loopback loopback "
             "denyno,rw,heads=64,tracks=32,fd=/dev/vda,blksz=512 blk cache=512k &")
@@ -19,12 +19,12 @@ LOOPBACK = ("on -T devb_t /proc/boot/devb-loopback loopback "
 
 def main() -> int:
     g = QemuGuest("ecu-blk-restart", disk_mb=16)
-    checks = {
+    checks = Checks({
         "Boot: hangar-blk attached, QNX6 mounted": False,
         "Pre-fault: file written and flushed to /dev/vda": False,
         "hangar-blk killed while /mnt mounted, re-attached with IRQ": False,
         "Storage stack restarted, file read back intact": False,
-    }
+    })
     try:
         checks["Boot: hangar-blk attached, QNX6 mounted"] = (
             g.wait_line(r"HANGAR_READY id=ecu-blk-restart blk=1 .*", 25)
