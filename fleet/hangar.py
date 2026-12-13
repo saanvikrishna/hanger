@@ -227,7 +227,9 @@ def cmd_up(args: argparse.Namespace) -> int:
             for i in range(n)
         ]
         for fut in concurrent.futures.as_completed(futs):
-            results.append(fut.result())
+            res = fut.result()
+            results.append(res)
+            print(f"  {res['id']}  {'ready' if res['ready'] else 'NOT READY'}  ({len(results)} of {n})", flush=True)
 
     results.sort(key=lambda r: r["id"])
     FLEET_FILE.write_text(json.dumps(results, indent=2))
@@ -565,7 +567,10 @@ def cmd_restore(args: argparse.Namespace) -> int:
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.count, 16)) as pool:
         futs = [pool.submit(restore_one, i, snap_dir) for i in range(args.count)]
         for fut in concurrent.futures.as_completed(futs):
-            results.append(fut.result())
+            res = fut.result()
+            results.append(res)
+            state = "running, token verified" if res["ready"] else "NOT READY"
+            print(f"  {res['id']}  {state}  ({len(results)} of {args.count})", flush=True)
 
     results.sort(key=lambda r: r["id"])
     n = args.count
