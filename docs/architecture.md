@@ -92,6 +92,7 @@ A 16550 resource manager for VMs without hwinfo.
 - An RX thread waits on the UART interrupt (IRQ 4) and fills a ring buffer.
 - Reads never block the resource manager: waiting readers are queued and answered from a pulse, so console output is never delayed by a reader.
 - Implements `ICANON`, `ECHO`, `ICRNL`, `O_NONBLOCK` and `io_unblock` (signals interrupt a blocked read).
+- Supports terminal sessions: it can be a controlling terminal (`tcsetsid()`, `tcsetpgrp()` through `procmgr_session()`), and Ctrl-C/Ctrl-\\ signal the foreground process group, so the shell has full job control.
 
 ### Fleet agent: `hangar-agent` (`drivers/agent/hangar_agent.c`)
 - Verifies block I/O with a save/write/verify/restore cycle on the last sector.

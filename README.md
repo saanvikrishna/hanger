@@ -80,7 +80,7 @@ QNX security policy enforcement: 4 of 4 checks passed
 - **One image, many identities.** The shim patches each instance's ECU id and virtio device list into the IFS at boot. No per-ECU image builds.
 - **Storage driver.** `hangar-blk` serves `/dev/vda` as a QNX resource manager. It is interrupt-driven, bounds-checked and durable (`VIRTIO_BLK_F_FLUSH` backs `fsync`), resets and recovers a stalled device, and is mounted as QNX6 through `io-blk`.
 - **Native x86_64 io-sock network driver.** `devs-vtnet_mmio.so` is built against the SDP 8.0 io-sock headers, with per-descriptor TX/RX DMA buffers, validated receive lengths and interface counters. It supports legacy and modern virtio-MMIO.
-- **Console driver.** `hangar-ser` provides `/dev/ser1` with interrupt-driven RX, termios canonical/echo handling and readers that never stall the console.
+- **Console driver.** `hangar-ser` provides `/dev/ser1` with interrupt-driven RX, termios canonical/echo handling, readers that never stall the console, and terminal sessions with job control.
 - **Driver restartability.** Killing `hangar-blk` mid-mount or `io-sock` mid-traffic is recovered without a reboot. File contents and TCP service survive.
 - **Enforced least privilege.** Each service runs under its own security type with `on -T`; the HANGAR drivers also run as non-root users.
 - **Fleet tool for CI.** `hangar up / verify / snapshot / restore` launches 20 Firecracker or 5 networked QEMU ECUs, verifies each one, emits JUnit XML and restores 100 isolated clones from one snapshot.

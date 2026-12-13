@@ -23,7 +23,8 @@
 type hangar_ser_t;
 type hangar_blk_t;
 
-# 8250 console resource manager: port I/O, the UART IRQ, and /dev/ser1 only.
+# 8250 console resource manager: port I/O, the UART IRQ, terminal session
+# (job control) support, and /dev/ser1 only.
 allow_attach hangar_ser_t {
     /dev/ser1
 };
@@ -33,6 +34,7 @@ allow hangar_ser_t self:ability {
     interrupt
     pathspace
     public_channel
+    session
 };
 
 # virtio-blk resource manager: MMIO + DMA memory, its IRQ, and /dev/vda only.
