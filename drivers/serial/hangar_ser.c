@@ -15,6 +15,9 @@
  *   - ICANON reads complete on a newline; non-canonical reads return as soon
  *     as any input is available. Blocked readers are released with EINTR when
  *     the client is signalled (io_unblock).
+ *   - Session support: /dev/ser1 can be a controlling terminal (tcsetsid(),
+ *     tcsetpgrp() via procmgr_session()), and with ISIG set, Ctrl-C and Ctrl-\
+ *     signal the foreground process group, so shells get full job control.
  */
 
 #include <errno.h>
@@ -29,6 +32,8 @@
 #include <sys/dispatch.h>
 #include <sys/dcmd_chr.h>
 #include <sys/neutrino.h>
+#include <sys/procmgr.h>
+#include <signal.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -43,8 +48,11 @@ static struct termios g_termios = {
     .c_iflag = ICRNL,
     .c_oflag = OPOST | ONLCR,
     .c_cflag = CS8 | CREAD | CLOCAL,
-    .c_lflag = ICANON | ECHO | ECHOE | ECHOK,
+    .c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK,
 };
+
+static pid_t g_sid = -1;    /* session that owns this terminal */
+static pid_t g_pgrp = -1;   /* foreground process group */
 
 static pthread_mutex_t g_tx_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_rx_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -115,6 +123,13 @@ static void *rx_thread(void *arg) {
             char c = (char)in8(COM1_PORT);
             if (c == '\r' && (g_termios.c_iflag & ICRNL)) {
                 c = '\n';
+            }
+            if ((g_termios.c_lflag & ISIG) && g_pgrp > 0 &&
+                (c == g_termios.c_cc[VINTR] || c == g_termios.c_cc[VQUIT])) {
+                int sig = (c == g_termios.c_cc[VINTR]) ? SIGINT : SIGQUIT;
+                procmgr_session(0, g_pgrp, sig, PROCMGR_SESSION_SIGNAL_PGRP);
+                g_tail = g_head;            /* flush pending input, like a tty */
+                continue;
             }
             if (ring_count() < RX_RING_SIZE) {
                 g_ring[g_head++ % RX_RING_SIZE] = c;
@@ -309,6 +324,33 @@ static int io_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
         memset(&msg->o, 0, sizeof(msg->o));
         /* A mode change (e.g. leaving canonical mode) may satisfy a waiter. */
         service_waiters();
+        return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o));
+    }
+    case DCMD_CHR_TCSETSID: {
+        /* tcsetsid(): this terminal becomes the session's controlling tty */
+        if ((size_t)msg->i.nbytes < sizeof(pid_t)) return EINVAL;
+        g_sid = *(pid_t *)_DEVCTL_DATA(msg->i);
+        g_pgrp = g_sid;
+        memset(&msg->o, 0, sizeof(msg->o));
+        return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o));
+    }
+    case DCMD_CHR_TCGETSID:
+    case DCMD_CHR_TCGETPGRP: {
+        pid_t *out = (pid_t *)_DEVCTL_DATA(msg->o);
+        pid_t v = ((unsigned)msg->i.dcmd == (unsigned)DCMD_CHR_TCGETSID) ? g_sid : g_pgrp;
+        if (v <= 0) return ENOTTY;
+        *out = v;
+        memset(&msg->o, 0, sizeof(msg->o));
+        return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o) + sizeof(pid_t));
+    }
+    case DCMD_CHR_TCSETPGRP: {
+        /* tcsetpgrp(): move the foreground process group (job control) */
+        if ((size_t)msg->i.nbytes < sizeof(pid_t)) return EINVAL;
+        pid_t pgrp = *(pid_t *)_DEVCTL_DATA(msg->i);
+        if (g_sid <= 0) return ENOTTY;
+        if (procmgr_session(0, g_sid, pgrp, PROCMGR_SESSION_SETPGRP) == -1) return errno;
+        g_pgrp = pgrp;
+        memset(&msg->o, 0, sizeof(msg->o));
         return _RESMGR_PTR(ctp, &msg->o, sizeof(msg->o));
     }
     default:
