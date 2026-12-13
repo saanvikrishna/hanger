@@ -87,18 +87,7 @@ QNX security policy enforcement: 4 of 4 checks passed
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    CLI["fleet/hangar.py"] --> VMM["Firecracker / QEMU microvm"]
-    VMM -- "PVH entry, virtio-MMIO" --> PVH["PVH boot shim"]
-    PVH --> QNX["QNX 8.0: startup-apic + procnto"]
-    QNX --> SER["hangar-ser /dev/ser1"]
-    QNX --> BLK["hangar-blk /dev/vda"] --> FS["devb-loopback + fs-qnx6 /mnt"]
-    QNX --> NET["io-sock + devs-vtnet_mmio.so vtnet0"]
-    SUP["hangar-net-supervisor"] -. restarts .-> NET
-    AG["hangar-agent"] --> FS & NET
-    AG -- "HANGAR_READY, TCP :8080" --> CLI
-```
+![HANGAR architecture: the fleet tool starts Firecracker or QEMU microvm; the PVH boot shim hands off to QNX startup; the HANGAR drivers bring up the console, storage and networking inside each QNX guest](docs/hangar-architecture.svg)
 
 | Layer | Component | Source |
 |---|---|---|
@@ -177,7 +166,7 @@ drivers/
 fleet/hangar.py            fleet CLI: up, verify, snapshot, restore
 scripts/                   build, host setup, network supervisor, guest tests
 tests/                     unit tests and the full suite runner
-docs/                      architecture and codelab
+docs/                      architecture guide, diagram and codelab
 ```
 
 ## License
