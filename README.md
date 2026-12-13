@@ -83,7 +83,7 @@ QNX security policy enforcement: 4 of 4 checks passed
 - **Console driver.** `hangar-ser` provides `/dev/ser1` with interrupt-driven RX, termios canonical/echo handling, readers that never stall the console, and terminal sessions with job control.
 - **Driver restartability.** Killing `hangar-blk` mid-mount or `io-sock` mid-traffic is recovered without a reboot. File contents and TCP service survive.
 - **Enforced least privilege.** Each service runs under its own security type with `on -T`; the HANGAR drivers also run as non-root users.
-- **Fleet tool for CI.** `hangar up / verify / snapshot / restore` launches 20 Firecracker or 5 networked QEMU ECUs, verifies each one, emits JUnit XML and restores 100 isolated clones from one snapshot.
+- **Fleet tool for CI.** `hangar up / verify / snapshot / restore / shell` launches 20 Firecracker or 5 networked QEMU ECUs, verifies each one, emits JUnit XML and restores 100 isolated clones from one snapshot.
 
 ## Architecture
 
@@ -146,6 +146,8 @@ python3 fleet/hangar.py down
 python3 fleet/hangar.py snapshot --out /tmp/hangar-snap
 python3 fleet/hangar.py restore 100 --snap /tmp/hangar-snap
 python3 fleet/hangar.py down
+
+python3 fleet/hangar.py shell     # QNX console of one ECU (Ctrl-A then X to power off)
 ```
 
 Firecracker networking uses a host TAP device. Create `hgrtap0` (10.0.2.2/24), and `tests/run_all_tests.sh` also runs the Firecracker network test (`scripts/test-qnx-fc-net.py`). Rootless QEMU networking needs no setup.
