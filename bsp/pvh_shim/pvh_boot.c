@@ -7,7 +7,15 @@
 
 #define HVM_START_MAGIC_VALUE 0x336ec578
 #define COM1_PORT 0x3f8
-#define HANGAR_BOOT_INFO_SIG "HANGBOOT"
+#define HANGAR_BOOT_INFO_TEMPLATE 0x31494248u /* "HBI1": unpatched bootinfo.dat */
+#define HANGAR_BOOT_INFO_PATCHED  1u
+
+#ifdef QNX_HANDOFF
+/* Bounds of the embedded QNX IFS payload (linker_qnx.ld). */
+extern char _qnx_ifs_start[], _qnx_ifs_end[];
+extern char _bss_end[];
+void pvh_handoff_mb1(uint64_t entry, uint32_t mb_info) __attribute__((noreturn));
+#endif
 
 struct hangar_boot_info {
     char sig[8];
@@ -137,7 +145,7 @@ struct acpi_madt {
 } __attribute__((packed));
 
 /* Install minimal ACPI 1.0 RSDP/RSDT/MADT in EBDA (0xD0000) if absent, so startup-apic configures IOAPIC GSI 0..23 */
-static void ensure_acpi_madt(uint64_t rsdp_paddr) {
+__attribute__((unused)) static void ensure_acpi_madt(uint64_t rsdp_paddr) {
     if (rsdp_paddr != 0) {
         return;
     }
@@ -200,8 +208,9 @@ static void ensure_acpi_madt(uint64_t rsdp_paddr) {
     rsdp->checksum = acpi_checksum(rsdp, sizeof(*rsdp));
 
     /* Point BDA EBDA segment (0x40E) to 0xD000 (phys 0xD0000) */
-    volatile uint16_t *ebda_ptr = (volatile uint16_t *)(uintptr_t)(0x00000400ULL + 0x0EULL);
-    *ebda_ptr = 0xD000u;
+    uintptr_t ebda_addr = 0x0000040EULL;
+    __asm__ ("" : "+r"(ebda_addr)); /* opaque low-memory address: BIOS data area */
+    *(volatile uint16_t *)ebda_addr = 0xD000u;
 
     serial_puts("[HANGAR-PVH] installed ACPI MADT @ 0xd0000 (EBDA=0xd000, IOAPIC=0xfec00000 GSI=0)\n");
 }
@@ -226,7 +235,7 @@ struct multiboot_mmap_entry {
     uint32_t type;
 } __attribute__((packed));
 
-static void build_multiboot_info(const struct hvm_start_info *si, uint64_t ram_above_1m) {
+__attribute__((unused)) static void build_multiboot_info(const struct hvm_start_info *si, uint64_t ram_above_1m) {
     volatile struct multiboot_info *mb = (volatile struct multiboot_info *)(uintptr_t)0x000D1000ULL;
     volatile struct multiboot_mmap_entry *mb_mmap = (volatile struct multiboot_mmap_entry *)(uintptr_t)0x000D1100ULL;
 
@@ -241,16 +250,42 @@ static void build_multiboot_info(const struct hvm_start_info *si, uint64_t ram_a
         mb->cmdline = (uint32_t)si->cmdline_paddr;
     }
 
-    if (si->memmap_paddr != 0 && si->memmap_entries > 0) {
+    if (si->version >= 1 && si->memmap_paddr != 0 && si->memmap_entries > 0) {
         const struct hvm_memmap_table_entry *mm =
             (const struct hvm_memmap_table_entry *)(uintptr_t)si->memmap_paddr;
+        /* The shim image, its page tables and stack ([0x100000, shim_end))
+         * stay live until QNX startup installs its own: report them as
+         * reserved so startup never hands that memory out. */
+#ifdef QNX_HANDOFF
+        const uint64_t shim_lo = 0x00100000ULL;
+        const uint64_t shim_hi = ((uint64_t)(uintptr_t)_bss_end + 0xFFFULL) & ~0xFFFULL;
+#else
+        const uint64_t shim_lo = 0, shim_hi = 0;
+#endif
         uint32_t count = 0;
-        for (uint32_t i = 0; i < si->memmap_entries && count < 16; i++) {
+        for (uint32_t i = 0; i < si->memmap_entries && count < 14; i++) {
             if (mm[i].size == 0) continue;
+            uint64_t a = mm[i].addr, e = mm[i].addr + mm[i].size;
+            uint32_t type = (mm[i].type == 1u) ? 1u : 2u;
+            if (type == 1u && shim_hi > shim_lo && a < shim_hi && e > shim_lo) {
+                uint64_t cut_lo = (a > shim_lo) ? a : shim_lo;
+                uint64_t cut_hi = (e < shim_hi) ? e : shim_hi;
+                const uint64_t lo[3] = {a, cut_lo, cut_hi};
+                const uint64_t hi[3] = {cut_lo, cut_hi, e};
+                for (int k = 0; k < 3; k++) {
+                    if (hi[k] <= lo[k]) continue;
+                    mb_mmap[count].size = 20u;
+                    mb_mmap[count].addr = lo[k];
+                    mb_mmap[count].len = hi[k] - lo[k];
+                    mb_mmap[count].type = (k == 1) ? 2u : 1u;
+                    count++;
+                }
+                continue;
+            }
             mb_mmap[count].size = 20u;
-            mb_mmap[count].addr = mm[i].addr;
+            mb_mmap[count].addr = a;
             mb_mmap[count].len = mm[i].size;
-            mb_mmap[count].type = (mm[i].type == 1u) ? 1u : 2u;
+            mb_mmap[count].type = type;
             count++;
         }
         if (count > 0) {
@@ -307,18 +342,29 @@ void pvh_main(uint64_t start_info_paddr) {
         serial_puts("\n");
         log_virtio_cmdline(cmdline);
 
-        /* Locate HANGBOOT slot inside embedded QNX IFS (0x400000..0x1800000) */
+        /* Locate the bootinfo.dat template inside the embedded QNX IFS: the
+         * 8-byte signature followed by the unpatched-template version word.
+         * Drivers never store the signature contiguously, so only
+         * bootinfo.dat can match. */
         volatile struct hangar_boot_info *bi = NULL;
-        for (uintptr_t addr = 0x00400000; addr < 0x01800000; addr += 4) {
-            const char *s = (const char *)addr;
+#ifdef QNX_HANDOFF
+        uintptr_t scan_lo = (uintptr_t)_qnx_ifs_start;
+        uintptr_t scan_hi = (uintptr_t)_qnx_ifs_end - sizeof(struct hangar_boot_info);
+        for (uintptr_t addr = scan_lo; addr <= scan_hi; addr++) { /* mkifs does not align file data */
+            const volatile char *s = (const volatile char *)addr;
             if (s[0]=='H'&&s[1]=='A'&&s[2]=='N'&&s[3]=='G'&&
-                s[4]=='B'&&s[5]=='O'&&s[6]=='O'&&s[7]=='T') {
+                s[4]=='B'&&s[5]=='O'&&s[6]=='O'&&s[7]=='T' &&
+                ((const volatile struct hangar_boot_info *)addr)->version == HANGAR_BOOT_INFO_TEMPLATE) {
                 bi = (volatile struct hangar_boot_info *)addr;
                 break;
             }
         }
+        if (!bi) {
+            serial_puts("[HANGAR-PVH] WARNING: bootinfo.dat template not found in IFS\n");
+        }
+#endif
         if (bi) {
-            bi->version = 1;
+            bi->version = HANGAR_BOOT_INFO_PATCHED;
             for (int i = 0; i < 32; i++) bi->hangar_id[i] = 0;
             for (int i = 0; i < 511 && cmdline[i]; i++) {
                 bi->cmdline[i] = cmdline[i];
@@ -342,7 +388,7 @@ void pvh_main(uint64_t start_info_paddr) {
     }
 
     uint64_t ram_above_1m = 0;
-    if (si->memmap_paddr != 0 && si->memmap_entries > 0) {
+    if (si->version >= 1 && si->memmap_paddr != 0 && si->memmap_entries > 0) {
         struct hvm_memmap_table_entry *mm =
             (struct hvm_memmap_table_entry *)(uintptr_t)si->memmap_paddr;
         for (uint32_t i = 0; i < si->memmap_entries && i < 16; i++) {
@@ -375,12 +421,7 @@ void pvh_main(uint64_t start_info_paddr) {
     serial_puts("[HANGAR-PVH] Handing off to QNX 8.0 startup (MB1) @ ");
     serial_puthex64((uint64_t)QNX_ENTRY);
     serial_puts("...\n");
-    __asm__ volatile (
-        "jmp *%2"
-        :
-        : "a"((uint64_t)0x2BADB002ULL), "b"((uint64_t)0x000D1000ULL), "r"((uint64_t)QNX_ENTRY)
-        : "memory"
-    );
+    pvh_handoff_mb1((uint64_t)QNX_ENTRY, 0x000D1000u);
 #else
     /*
      * Standalone verification mode: emit HANGAR_READY for host/fleet tests.

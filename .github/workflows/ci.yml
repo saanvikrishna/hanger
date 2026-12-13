@@ -22,5 +22,8 @@ jobs:
       - name: Run VirtIO-MMIO unit tests
         run: make test-virtio
 
-      - name: Verify fleet CLI syntax
-        run: python3 fleet/hangar.py --help
+      - name: Check fleet CLI and guest test scripts
+        run: |
+          python3 -m py_compile fleet/hangar.py scripts/*.py
+          python3 fleet/hangar.py --help
+          bash -n scripts/build-qnx.sh scripts/setup-host.sh tests/run_all_tests.sh

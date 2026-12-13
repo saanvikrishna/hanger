@@ -110,36 +110,41 @@ static void spawn_tcp_health_responder(const char *id) {
     }
 }
 
+/*
+ * Non-destructive block I/O check on the last sector of /dev/vda: save it,
+ * write a pattern, read it back, then restore the original contents.
+ * Runs before the filesystem is mounted. Returns 1 on success.
+ */
 static int verify_blk_io(void) {
     int fd = open("/dev/vda", O_RDWR);
     if (fd < 0) {
-        return 0;
+        return -1;
     }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 1024) {
+        close(fd);
+        return -1;
+    }
+    off_t off = (st.st_size / 512 - 1) * 512;
 
-    char wbuf[512];
-    char rbuf[512];
+    char saved[512], wbuf[512], rbuf[512];
     memset(wbuf, 0, sizeof(wbuf));
-    memset(rbuf, 0, sizeof(rbuf));
-    snprintf(wbuf, sizeof(wbuf), "HANGAR_QNX8_VIRTIO_BLK_VERIFIED");
+    snprintf(wbuf, sizeof(wbuf), "HANGAR_QNX8_VIRTIO_BLK_VERIFIED pid=%d", (int)getpid());
 
-    if (write(fd, wbuf, sizeof(wbuf)) != (ssize_t)sizeof(wbuf)) {
-        close(fd);
-        return -1;
+    int ok = pread(fd, saved, sizeof(saved), off) == (ssize_t)sizeof(saved) &&
+             pwrite(fd, wbuf, sizeof(wbuf), off) == (ssize_t)sizeof(wbuf) &&
+             pread(fd, rbuf, sizeof(rbuf), off) == (ssize_t)sizeof(rbuf) &&
+             memcmp(wbuf, rbuf, sizeof(wbuf)) == 0;
+    if (pwrite(fd, saved, sizeof(saved), off) != (ssize_t)sizeof(saved)) {
+        ok = 0;
     }
-    if (lseek(fd, 0, SEEK_SET) != 0) {
-        close(fd);
-        return -1;
-    }
-    if (read(fd, rbuf, sizeof(rbuf)) != (ssize_t)sizeof(rbuf)) {
-        close(fd);
-        return -1;
-    }
+    fsync(fd);
     close(fd);
-
-    return (memcmp(wbuf, rbuf, 31) == 0) ? 1 : -1;
+    return ok ? 1 : -1;
 }
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0); /* console agent: emit each marker line immediately */
     char id_buf[32] = "ecu-000";
     struct hangar_mmio_slot slots[8];
     hangar_discover_mmio_slots(slots, 8, id_buf, sizeof(id_buf));
@@ -156,6 +161,8 @@ int main(int argc, char **argv) {
     int has_blk = (stat("/dev/vda", &st) == 0);
     int has_vtnet = (system("/proc/boot/ifconfig vtnet0 >/dev/null 2>&1") == 0);
     int net_ok = 0;
+    int blk_ok = 0;
+    int mount_ok = 0;
 
     if (has_vtnet) {
         spawn_tcp_health_responder(id);
@@ -181,6 +188,7 @@ int main(int argc, char **argv) {
     if (has_blk) {
         int blk_rc = verify_blk_io();
         if (blk_rc == 1) {
+            blk_ok = 1;
             printf("HANGAR_BLK_TEST PASS (/dev/vda 512B write+read verified)\n");
         } else {
             printf("HANGAR_BLK_TEST FAIL (rc=%d)\n", blk_rc);
@@ -189,9 +197,14 @@ int main(int argc, char **argv) {
 
     int has_lo = (stat("/dev/lo0", &st) == 0);
     if (has_lo) {
-        int mk_rc = system("/proc/boot/mkqnx6fs -q /dev/lo0");
-        int mt_rc = (mk_rc == 0) ? system("/proc/boot/mount -t qnx6 -o sync=optional /dev/lo0 /mnt") : -1;
-        if (mk_rc == 0 && mt_rc == 0) {
+        /* Keep an existing per-ECU filesystem; format only a blank disk. */
+        int mk_rc = 0;
+        int mt_rc = system("/proc/boot/mount -t qnx6 -o sync=optional /dev/lo0 /mnt >/dev/null 2>&1");
+        if (mt_rc != 0) {
+            mk_rc = system("/proc/boot/mkqnx6fs -q /dev/lo0");
+            mt_rc = (mk_rc == 0) ? system("/proc/boot/mount -t qnx6 -o sync=optional /dev/lo0 /mnt") : -1;
+        }
+        if (mt_rc == 0) {
             FILE *fp = fopen("/mnt/ecu_state.txt", "w");
             if (fp) {
                 fprintf(fp, "HANGAR_QNX6_MOUNT_OK id=%s\n", id);
@@ -204,6 +217,7 @@ int main(int argc, char **argv) {
                 fclose(fp);
             }
             if (strncmp(buf, "HANGAR_QNX6_MOUNT_OK", 20) == 0) {
+                mount_ok = 1;
                 printf("HANGAR_MOUNT_TEST PASS (/dev/lo0 -> /mnt qnx6fs verified)\n");
             } else {
                 printf("HANGAR_MOUNT_TEST FAIL (readback mismatch)\n");
@@ -214,7 +228,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("HANGAR_READY id=%s blk=%d lo=%d net=%d\n", id, has_blk, has_lo, net_ok);
+    /* Report test outcomes, not device presence. */
+    printf("HANGAR_READY id=%s blk=%d lo=%d net=%d\n", id, blk_ok, mount_ok, net_ok);
     fflush(stdout);
     return 0;
 }

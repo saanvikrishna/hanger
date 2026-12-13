@@ -1,35 +1,45 @@
 #!/usr/bin/env bash
+# HANGAR full verification suite: host unit tests + QNX 8.0 guest tests on
+# QEMU -M microvm and Firecracker. Requires KVM and a built image
+# (QNX_SDP=~/qnx800 bash scripts/build-qnx.sh && make -C bsp/pvh_shim qnx-pvh).
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
-echo "=== 1. Build PVH Shim & Run VirtIO-MMIO Unit Tests ==="
+echo "=== 1. Host: PVH shim build + virtio-MMIO unit tests ==="
 make all
 
-echo "=== 2. Firecracker QNX 8.0 Interrupt-Driven VirtIO-Blk + QNX6 Mount ==="
-python3 scripts/test-qnx-fc-blk.sh
+echo "=== 2. Firecracker: interrupt-driven virtio-blk + QNX6 mount ==="
+python3 scripts/test-qnx-fc-blk.py
 
 if ip link show hgrtap0 >/dev/null 2>&1; then
-    echo "=== 3. Firecracker QNX 8.0 io-sock devs-vtnet_mmio.so Bidirectional Ping ==="
-    python3 scripts/test-qnx-fc-net.sh
+    echo "=== 2b. Firecracker: devs-vtnet_mmio.so over host TAP ==="
+    python3 scripts/test-qnx-fc-net.py
 fi
 
-echo "=== 4. QEMU -M microvm QNX 8.0 5-ECU Fleet (Disk + Mount + Rootless VirtIO-Net TCP) ==="
+echo "=== 3. QEMU microvm: 5-ECU fleet with disk, QNX6 mount and virtio-net TCP ==="
 python3 fleet/hangar.py doctor
-python3 fleet/hangar.py up 5 --backend qemu --kernel build/hangar-qnx-pvh.elf --mem 64 --disk-mb 16 --net --timeout 30 --parallel 5
+python3 fleet/hangar.py up 5 --backend qemu --kernel build/hangar-qnx-pvh.elf --mem 64 --disk-mb 16 --net --timeout 40 --parallel 5
 python3 fleet/hangar.py status
-python3 fleet/hangar.py verify
+python3 fleet/hangar.py verify --junit build/junit-qemu.xml
 python3 fleet/hangar.py down
 
-echo "=== 4b. M6 Microkernel Driver Restartability (slay hangar-blk -> re-attach & I/O resume) ==="
-python3 scripts/test-qnx-driver-restart.sh
+echo "=== 4. Driver restartability: block storage stack ==="
+python3 scripts/test-qnx-driver-restart.py
 
-echo "=== 5. Firecracker QNX 8.0 20-ECU Fleet (Disk + Mount + JUnit) ==="
+echo "=== 5. Driver restartability: network stack ==="
+python3 scripts/test-qnx-net-restart.py
+
+echo "=== 6. QNX security policy enforcement ==="
+python3 scripts/test-qnx-secpol.py
+
+echo "=== 7. Firecracker: 20-ECU fleet with disk + QNX6 mount ==="
 python3 fleet/hangar.py up 20 --backend firecracker --kernel build/hangar-qnx-pvh.elf --mem 64 --disk-mb 16 --timeout 45 --parallel 8
 python3 fleet/hangar.py verify --junit build/junit.xml
 python3 fleet/hangar.py down
 
-echo "=== 6. Firecracker QNX 8.0 Snapshot & 100-Clone Per-Disk Restore ==="
+echo "=== 8. Firecracker: snapshot + 100 clones with per-clone identity and disk isolation ==="
 python3 fleet/hangar.py snapshot --kernel build/hangar-qnx-pvh.elf --mem 64 --out /tmp/hangar-snap
 python3 fleet/hangar.py restore 100 --snap /tmp/hangar-snap
 python3 fleet/hangar.py down
 
-echo "=== ALL STRICT HANGAR TESTS PASSED ==="
+echo "=== ALL HANGAR TESTS PASSED ==="

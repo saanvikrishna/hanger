@@ -14,7 +14,7 @@ shutil.copy2("build/hangar-qnx-pvh.elf", kernel)
 cfg = {
     "boot-source": {
         "kernel_image_path": str(kernel),
-        "boot_args": "console=ttyS0 hangar.id=fc-net-01 pci=off",
+        "boot_args": "console=ttyS0 hangar.id=fc-net-01",
     },
     "machine-config": {"vcpu_count": 1, "mem_size_mib": 128},
     "drives": [],

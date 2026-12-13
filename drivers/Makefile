@@ -9,16 +9,13 @@ IOSOCK_CFLAGS = -O2 -fPIC -D__FreeBSD__ -D_KERNEL -DHAVE_KERNEL_OPTION_HEADERS -
 	-DSMP -DEARLY_AP_STARTUP -DVIMAGE -DALTQ -DDEV_NETMAP -D_STRINGS_H_INCLUDED -D_UNISTD_H_INCLUDED \
 	-I$(DEVS_INC) -I$(DEVS_INC)/contrib/ck/include -I$(DEVS_INC)/include_x86_64 -I$(DEVS_INC)/qnx -I$(DEVS_INC)/qnx-gen -I$(DEVS_INC)/sys-nto
 
-all: $(OUT_DIR)/hangar-blk $(OUT_DIR)/hangar-net $(OUT_DIR)/hangar-agent $(OUT_DIR)/hangar-ser $(OUT_DIR)/devs-vtnet_mmio.so
+all: $(OUT_DIR)/hangar-blk $(OUT_DIR)/hangar-agent $(OUT_DIR)/hangar-ser $(OUT_DIR)/devs-vtnet_mmio.so
 
 $(OUT_DIR):
 	mkdir -p $(OUT_DIR)
 
 $(OUT_DIR)/hangar-blk: common/virtio_mmio.c virtio-blk/virtio_blk.c | $(OUT_DIR)
 	$(QCC) $(CFLAGS) common/virtio_mmio.c virtio-blk/virtio_blk.c $(LDFLAGS) -o $@
-
-$(OUT_DIR)/hangar-net: common/virtio_mmio.c virtio-net/virtio_net.c | $(OUT_DIR)
-	$(QCC) $(CFLAGS) common/virtio_mmio.c virtio-net/virtio_net.c $(LDFLAGS) -o $@
 
 $(OUT_DIR)/hangar-agent: common/virtio_mmio.c agent/hangar_agent.c | $(OUT_DIR)
 	$(QCC) $(CFLAGS) common/virtio_mmio.c agent/hangar_agent.c $(LDFLAGS) -lsocket -o $@

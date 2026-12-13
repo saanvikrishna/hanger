@@ -14,7 +14,7 @@ with open(disk, "wb") as f:
 cfg = {
     "boot-source": {
         "kernel_image_path": str(Path("build/hangar-qnx-pvh.elf").resolve()),
-        "boot_args": "console=ttyS0 hangar.id=fc-virtio-01 pci=off",
+        "boot_args": "console=ttyS0 hangar.id=fc-virtio-01",
     },
     "machine-config": {"vcpu_count": 1, "mem_size_mib": 128},
     "drives": [

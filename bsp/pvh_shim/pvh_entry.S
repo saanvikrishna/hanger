@@ -29,7 +29,7 @@ _pvh_start:
     /* Save hvm_start_info pointer (%ebx) in %esi */
     movl %ebx, %esi
 
-    /* Set up temporary 32-bit stack */
+    /* Set up the initial 32-bit stack */
     movl $_pvh_stack_top, %esp
 
     /* Clear BSS (includes page tables) */
@@ -118,6 +118,23 @@ _pvh_long_mode:
     hlt
     jmp .Lhalt64
 
+/*
+ * void pvh_handoff_mb1(uint64_t entry, uint32_t mb_info)   (rdi, rsi)
+ *
+ * QNX 8.0's x86_64 startup entry point (the IFS ELF e_entry) is 64-bit code:
+ * it is entered in long mode with EAX = 0x2BADB002 and EBX = &multiboot_info,
+ * on the shim's identity-mapped page tables (which the Multiboot memory map
+ * marks reserved, so startup never allocates over them).
+ */
+.globl pvh_handoff_mb1
+.type pvh_handoff_mb1, @function
+pvh_handoff_mb1:
+    cli
+    movq %rdi, %rcx
+    movl %esi, %ebx
+    movl $0x2BADB002, %eax
+    jmp *%rcx
+
 .section .rodata
 .align 16
 _pvh_gdt64:
@@ -147,3 +164,5 @@ _pvh_pd3:
 _pvh_stack_bottom:
     .skip 16384
 _pvh_stack_top:
+
+.section .note.GNU-stack, "", @progbits

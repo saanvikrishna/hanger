@@ -1,51 +1,242 @@
-# HANGAR QNX 8.0 Security Policy (least-privilege driver & agent types)
-# Compiled with: secpolcompile -m -o build/secpol.bin bsp/hangar.secpol
+# HANGAR QNX 8.0 security policy.
+#
+# Every long-running service is started with `on -T <type>` (bsp/microvm.build)
+# after `secpolpush` loads this policy, so each process holds only the abilities
+# and path-space attachments listed for its type:
+#
+#   hangar_ser_t / hangar_blk_t   HANGAR drivers, run as non-root users 20/21
+#   io_sock_t                     io-sock + devs-vtnet_mmio.so (started by netsup_t)
+#   netsup_t                      hangar-net-supervisor (may only start io_sock_t)
+#   devb_t                        devb-loopback / io-blk / fs-qnx6
+#   hangar_agent_t                fleet readiness agent
+#   console_t                     operator shell on /dev/ser1
+#   slogger2_t, pipe_t, random_t  QNX system services
+#
+# The service rules were recorded with secpolgenerate while exercising the
+# full workload (boot, block I/O, QNX6 mount, networking, driver kill and
+# restart, clone identity writes); MMIO/IRQ ranges are generalised so one
+# policy covers both QEMU microvm and Firecracker.
+#
+# Built by `make qnx-ifs`: secpolcompile -m -o build/secpol.bin bsp/hangar.secpol,
+# installed in the IFS as /proc/boot/secpol.bin.
 
 type hangar_ser_t;
 type hangar_blk_t;
-type hangar_agent_t;
-type io_sock_t;
 
+# 8250 console resource manager: port I/O, the UART IRQ, and /dev/ser1 only.
 allow_attach hangar_ser_t {
     /dev/ser1
 };
+allow hangar_ser_t self:ability {
+    nonroot
+    io
+    interrupt
+    pathspace
+    public_channel
+};
 
+# virtio-blk resource manager: MMIO + DMA memory, its IRQ, and /dev/vda only.
 allow_attach hangar_blk_t {
     /dev/vda
 };
-
-allow_attach io_sock_t {
-    /dev/socket
-    /dev/io-sock
-};
-
-allow hangar_ser_t self:ability {
-    nonroot
-    pathspace
-    io
-    interrupt
-};
-
 allow hangar_blk_t self:ability {
     nonroot
-    pathspace
-    mem_phys
-    map_fixed
+    io
     interrupt
-    rsrcdbmgr
+    pathspace
+    public_channel
+    mem_phys
 };
 
-allow io_sock_t self:ability {
-    nonroot
-    pathspace
-    mem_phys
-    map_fixed
-    interrupt
-    prot_exec
-    rsrcdbmgr
-};
+type console_t;
+type devb_t;
+type devb_t__run;
+type hangar_agent_t;
+type io_sock_t;
+type netsup_t;
+type pipe_t;
+type pipe_t__run;
+type random_t;
+type random_t__run;
+type slogger2_t;
+type slogger2_t__run;
 
-allow hangar_agent_t self:ability {
-    nonroot
+ability iofunc/dup allow { root };
+ability vfs/mount-blk allow { root };
+ability vfs/pregrow allow { root };
+ability vfs/relearn allow { root };
+ability vfs/stats-clear allow { root };
+ability vfs/fs-control allow { root };
+ability network/privport allow { root };
+ability network/rawsocket allow { root };
+ability network/reuseport allow { root };
+ability network/ipsec allow { root };
+ability network/admin allow { root };
+ability network/jailroot allow { root nonroot };
+
+# === Rules for type console_t ============
+allow console_t self:ability {
+    spawn_setuid:21
+    spawn_setgid:21
+    setuid:0
+    spawn
     fork
+    prot_exec
+    signal
+    pgrp
+    map_fixed
+    xprocess_query
+    channel_connect:pipe_t,devb_t,io_sock_t,hangar_blk_t,hangar_ser_t,slogger2_t,random_t
+    settypeid:hangar_blk_t,devb_t,io_sock_t
+    vfs/mount-blk
+    network/rawsocket
+    network/jailroot
+};
+
+# === Rules for type devb_t ============
+allow_attach devb_t {
+    mount:/
+    /dev/lo0
+    /mnt
+};
+allow devb_t self:ability {
+    pathspace
+    rsrcdbmgr
+    mem_lock
+    prot_exec
+    map_fixed
+    public_channel
+    able_create
+    channel_connect:hangar_blk_t,slogger2_t
+    settypeid:devb_t__run
+};
+derive_type devb_t run devb_t__run;
+
+# === Rules for type devb_t__run ============
+allow_attach devb_t__run {
+    /mnt
+};
+allow devb_t__run self:ability {
+    pathspace
+    rsrcdbmgr
+    prot_exec
+    map_fixed
+    channel_connect:slogger2_t
+};
+
+# === Rules for type hangar_agent_t ============
+allow hangar_agent_t self:ability {
+    setuid:0
+    spawn
+    fork
+    prot_exec
+    map_fixed
+    channel_connect:hangar_blk_t,random_t,devb_t,io_sock_t
+    vfs/mount-blk
+    network/rawsocket
+    network/jailroot
+};
+
+# === Rules for type io_sock_t ============
+allow_attach io_sock_t {
+    socket+:/dev/socket/1
+    socket+:/dev/socket/2
+    socket+:/dev/socket/28
+    socket+:/dev/socket/17
+    socket+:/dev/socket/38
+    socket+:/dev/socket/27
+    /dev/tun
+    /dev/tap
+    /dev/vmnet
+    mount:/
+    /dev/io-sock
+    /dev/bpf
+    /dev/netmap
+    /dev/pfil
+    /dev/pf
+};
+allow io_sock_t self:ability {
+    getid
+    pathspace
+    rlimit:14
+    mem_phys
+    mem_lock
+    prot_exec
+    interrupt
+    io
+    map_fixed
+    public_channel
+    able_create
+    channel_connect:slogger2_t,random_t
+};
+
+# === Rules for type netsup_t ============
+allow netsup_t self:ability {
+    spawn
+    fork
+    prot_exec
+    map_fixed
+    channel_connect:pipe_t,io_sock_t
+    settypeid:io_sock_t
+    network/admin
+    network/jailroot
+};
+
+# === Rules for type pipe_t ============
+allow_attach pipe_t {
+    pipe:/
+    /dev/pipe
+};
+allow pipe_t self:ability {
+    pathspace
+    prot_exec
+    map_fixed
+    public_channel
+    settypeid:pipe_t__run
+};
+derive_type pipe_t run pipe_t__run;
+
+# === Rules for type random_t ============
+allow_attach random_t {
+    /dev/random
+    /dev/urandom
+};
+allow random_t self:ability {
+    pathspace
+    mem_lock
+    prot_exec
+    map_fixed
+    public_channel
+    srandom
+    channel_connect:slogger2_t
+    settypeid:random_t__run
+};
+derive_type random_t run random_t__run;
+
+# === Rules for type random_t__run ============
+allow random_t__run self:ability {
+    srandom
+};
+
+# === Rules for type slogger2_t ============
+allow_attach slogger2_t {
+    /dev/slog
+    /dev/slog2/notify
+    /dev/slog2/stdout
+    /dev/slog2/stderr
+    /dev/console
+};
+allow slogger2_t self:ability {
+    pathspace
+    prot_exec
+    map_fixed
+    public_channel
+    channel_connect:random_t
+    settypeid:slogger2_t__run
+};
+derive_type slogger2_t run slogger2_t__run;
+
+# === Rules for type slogger2_t__run ============
+allow slogger2_t__run self:ability {
+    channel_connect:random_t
 };
